@@ -6,10 +6,17 @@ type _ Effect.t +=
   | Parse_warning : { field : string; message : string } -> unit Effect.t
   | Get_net : Eio_unix.Net.t Effect.t
       (** Request the ambient network capability. Handled by front-ends via
-          [with_net]; network tools perform this instead of spawning their
-          own event loop. *)
+          [with_net] or [with_env]; network tools perform this instead of
+          spawning their own event loop. *)
+  | Get_clock : float Eio.Time.clock_ty Eio.Resource.t Effect.t
+      (** Request the ambient Eio clock for non-blocking timeouts. *)
+  | Get_proc_mgr : Eio_unix.Process.mgr_ty Eio.Resource.t Effect.t
+      (** Request the ambient Eio process manager for non-blocking,
+          cancellable subprocess execution. *)
 
 let get_net () = Effect.perform Get_net
+let get_clock () = Effect.perform Get_clock
+let get_proc_mgr () = Effect.perform Get_proc_mgr
 
 (** Run [f] with [Get_net] answered by [net]. Front-ends wrap their entire
     session in this so that tools (fetch, search, MCP over HTTP, ...) reuse
@@ -21,6 +28,25 @@ let with_net (net : Eio_unix.Net.t) f =
       | Get_net ->
         Some (fun (k : (a, _) Effect.Deep.continuation) ->
           Effect.Deep.continue k net)
+      | _ -> None
+  }
+
+let with_env env f =
+  let net = (env#net :> Eio_unix.Net.t) in
+  let clock = (env#clock :> float Eio.Time.clock_ty Eio.Resource.t) in
+  let proc_mgr = (env#process_mgr :> Eio_unix.Process.mgr_ty Eio.Resource.t) in
+  Effect.Deep.try_with f () {
+    effc = fun (type a) (eff : a Effect.t) ->
+      match eff with
+      | Get_net ->
+        Some (fun (k : (a, _) Effect.Deep.continuation) ->
+          Effect.Deep.continue k net)
+      | Get_clock ->
+        Some (fun (k : (a, _) Effect.Deep.continuation) ->
+          Effect.Deep.continue k clock)
+      | Get_proc_mgr ->
+        Some (fun (k : (a, _) Effect.Deep.continuation) ->
+          Effect.Deep.continue k proc_mgr)
       | _ -> None
   }
 

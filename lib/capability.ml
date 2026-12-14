@@ -218,7 +218,7 @@ let lookup model =
     on an 8k-context model, and small models choose badly when offered
     many options.  [finish] must stay — it is the completion protocol. *)
 let core_tool_names =
-  ["bash"; "read_file"; "write_file"; "ls"; "grep"; "finish"]
+  ["bash"; "read_file"; "edit_file"; "write_file"; "glob"; "grep"; "ls"; "finish"]
 
 (** Whether the session should expose only {!core_tool_names}.
     [profile] is the [tool_profile] config value: ["core"] and ["full"]
@@ -230,6 +230,12 @@ let use_core_profile ~profile cap =
   | "core" -> true
   | "full" -> false
   | _ -> cap.tool_calling <> Native || cap.context_window < 16_384
+
+let recommended_tool_output_len cap =
+  if cap.context_window >= 100_000 then 16_000
+  else if cap.context_window >= 32_000 then 8_000
+  else if cap.context_window >= 16_000 then 4_000
+  else 1_500
 
 (* ── Token estimation ─────────────────────────────────────────────────── *)
 

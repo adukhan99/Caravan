@@ -627,7 +627,7 @@ let callback st net clock _conn request body =
 
 let serve ~port ~provider_name ~model ~make_session =
   Eio_main.run @@ fun env ->
-  Effects.with_net env#net @@ fun () ->
+  Effects.with_env env @@ fun () ->
   Eio.Switch.run @@ fun sw ->
   let session = make_session env in
   let st = { session; tokens_in = 0; tokens_out = 0; provider_name; model } in

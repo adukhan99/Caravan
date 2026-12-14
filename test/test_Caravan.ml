@@ -180,14 +180,14 @@ let tool_check ?(cleanup = []) tool args_json check =
   ) cleanup
 
 let%test_unit "tool_dispatch_table" =
-  (* read_file: content round-trips *)
+  (* read_file: line-numbered content round-trips *)
   let () =
     let p = "tdt_read.txt" in
     let oc = open_out p in output_string oc "Hello Tool"; close_out oc;
     tool_check ~cleanup:[p]
       (Tool.Tool (module CaravanTools.Read_file.Read_file))
       (Printf.sprintf {|{"path": "%s"}|} p)
-      (fun res -> assert (res = "Hello Tool"))
+      (fun res -> assert (res = "  1 | Hello Tool"))
   in
 
   (* write_file: output message + disk content *)
@@ -202,7 +202,7 @@ let%test_unit "tool_dispatch_table" =
         assert (read_file p = "Written by test"))
   in
 
-  (* grep: filters matching lines only *)
+  (* grep: filters matching lines with path and 1-based line numbers *)
   let () =
     let p = "tdt_grep.txt" in
     let oc = open_out p in
@@ -211,7 +211,8 @@ let%test_unit "tool_dispatch_table" =
     tool_check ~cleanup:[p]
       (Tool.Tool (module CaravanTools.Grep.Grep))
       (Printf.sprintf {|{"path": "%s", "pattern": "foo"}|} p)
-      (fun res -> assert (res = "line 1: foo\nline 3: foo again"))
+      (fun res ->
+        assert (res = Printf.sprintf "%s:1:line 1: foo\n%s:3:line 3: foo again" p p))
   in
 
   (* sed: replaces in-place and reports success *)
@@ -983,7 +984,7 @@ let%test_unit "effects_exec_tool_not_swallowed_by_permission_wrapper" =
       Tool.dispatch tool (Printf.sprintf {|{"path": "%s"}|} path))
   in
   Sys.remove path;
-  assert (res = "payload");
+  assert (res = "  1 | payload");
   (* And denial still works. *)
   let denied =
     Effects.run_with_effects ~permission_policy:(fun _ _ -> false) (fun () ->
@@ -2900,4 +2901,293 @@ let%test_unit "tool_profile_selection" =
   assert (Capability.use_core_profile ~profile:"auto" small_native);
   (* the completion protocol is always part of the core surface *)
   assert (List.mem "finish" Capability.core_tool_names);
-  assert (Config.get_tool_profile () = "auto")
+  assert (List.mem "edit_file" Capability.core_tool_names);
+  assert (List.mem "glob" Capability.core_tool_names);
+  assert (Config.get_tool_profile () = "auto");
+  (* tool output retention scales with context window *)
+  assert (Capability.recommended_tool_output_len native >= 16_000);
+  assert (Capability.recommended_tool_output_len flaky <= 2_000)
+
+(* ── Sprint 1: Diff, Path_filter, Edit_file, Glob, Grep, Read_file, Bash ─ *)
+
+let%expect_test "diff_unified_expect" =
+  let before = "alpha\nbeta\ngamma\ndelta\nepsilon\n" in
+  let after  = "alpha\nbeta\nGAMMA\ndelta\nzeta\nepsilon\n" in
+  let u = Diff.unified ~context:1 ~old_label:"a/demo.txt" ~new_label:"b/demo.txt" before after in
+  let stats = Diff.stats_of_hunks (Diff.hunks ~context:1 before after) in
+  Format.printf "%s\nstats: +%d/-%d\nidentical: %S" u stats.added stats.removed
+    (Diff.unified before before);
+  [%expect {|
+    --- a/demo.txt
+    +++ b/demo.txt
+    @@ -2,4 +2,5 @@
+     beta
+    -gamma
+    +GAMMA
+     delta
+    +zeta
+     epsilon
+    stats: +2/-1
+    identical: "" |}]
+
+let%test_unit "path_filter_glob_and_gitignore" =
+  let check_glob ~pattern ~path ~expected =
+    let got = Path_filter.matches_glob ~pattern path in
+    if got <> expected then
+      failwith (Printf.sprintf "glob %S on %S: got %b, expected %b" pattern path got expected)
+  in
+  check_glob ~pattern:"**/*.ml" ~path:"foo.ml" ~expected:true;
+  check_glob ~pattern:"**/*.ml" ~path:"lib/tools/edit_file.ml" ~expected:true;
+  check_glob ~pattern:"**/*.ml" ~path:"lib/tools/edit_file.mli" ~expected:false;
+  check_glob ~pattern:"lib/**/*.{ml,mli}" ~path:"lib/diff.mli" ~expected:true;
+  check_glob ~pattern:"lib/**/*.{ml,mli}" ~path:"cli/cli.ml" ~expected:false;
+  check_glob ~pattern:"*.ml" ~path:"a/b/c.ml" ~expected:true;
+  check_glob ~pattern:"test_?.ml" ~path:"test_1.ml" ~expected:true;
+  check_glob ~pattern:"test_?.ml" ~path:"test_12.ml" ~expected:false;
+  (* gitignore negation & dir-only rules *)
+  let rules = Path_filter.parse_gitignore [
+    "# comment";
+    "*.log";
+    "!important.log";
+    "dist/";
+    "/root_only.txt";
+  ] in
+  assert (Path_filter.is_ignored rules ~is_dir:false "debug.log");
+  assert (Path_filter.is_ignored rules ~is_dir:false "sub/debug.log");
+  assert (not (Path_filter.is_ignored rules ~is_dir:false "important.log"));
+  assert (Path_filter.is_ignored rules ~is_dir:true "dist");
+  assert (not (Path_filter.is_ignored rules ~is_dir:false "dist"));
+  assert (Path_filter.is_ignored rules ~is_dir:false "root_only.txt");
+  assert (not (Path_filter.is_ignored rules ~is_dir:false "sub/root_only.txt"));
+  (* binary detection *)
+  assert (not (Path_filter.is_binary_bytes "hello utf-8\n"));
+  assert (Path_filter.is_binary_bytes "PNG\000binary")
+
+let rec rm_rf path =
+  if Sys.file_exists path then begin
+    let st = Unix.lstat path in
+    match st.Unix.st_kind with
+    | Unix.S_DIR ->
+      Sys.readdir path |> Array.iter (fun e -> rm_rf (Filename.concat path e));
+      Unix.rmdir path
+    | _ -> Sys.remove path
+  end
+
+let with_temp_dir prefix f =
+  let dir =
+    Filename.concat (Filename.get_temp_dir_name ())
+      (Printf.sprintf "%s_%d_%d" prefix (Unix.getpid ()) (Random.bits () land 0xffff))
+  in
+  Unix.mkdir dir 0o700;
+  Fun.protect ~finally:(fun () -> rm_rf dir) (fun () -> f dir)
+
+let write_txt path content =
+  let parent = Filename.dirname path in
+  if not (Sys.file_exists parent) then Config.mkdir_p parent;
+  let oc = open_out_bin path in
+  output_string oc content;
+  close_out oc
+
+let%test_unit "edit_file_surgical_and_guards" =
+  with_temp_dir "caravan_edit" (fun dir ->
+    let edit = Tool.Tool (module CaravanTools.Edit_file.Edit_file) in
+    let p = Filename.concat dir "sample.ml" in
+    write_txt p "let a = 1\nlet b = 2\nlet c = 1\n";
+    let contains needle hay = Re.execp (Re.compile (Re.str needle)) hay in
+
+    (* 1. Ambiguous match refused when replace_all=false *)
+    let ambig =
+      Tool.dispatch edit
+        (Yojson.Safe.to_string (`Assoc [
+          "path", `String p; "old_string", `String "= 1"; "new_string", `String "= 9"
+        ]))
+    in
+    assert (contains "matched 2 times" ambig);
+    assert (contains "lines 1, 3" ambig);
+    assert (read_file p = "let a = 1\nlet b = 2\nlet c = 1\n");
+
+    (* 2. Unique surgical replacement succeeds and returns unified diff *)
+    let ok =
+      Tool.dispatch edit
+        (Yojson.Safe.to_string (`Assoc [
+          "path", `String p; "old_string", `String "let b = 2"; "new_string", `String "let b = 42"
+        ]))
+    in
+    assert (contains "Edited" ok);
+    assert (contains "-let b = 2" ok);
+    assert (contains "+let b = 42" ok);
+    assert (read_file p = "let a = 1\nlet b = 42\nlet c = 1\n");
+
+    (* 3. replace_all=true updates all occurrences *)
+    let all =
+      Tool.dispatch edit
+        (Yojson.Safe.to_string (`Assoc [
+          "path", `String p; "old_string", `String "= 1"; "new_string", `String "= 7";
+          "replace_all", `Bool true
+        ]))
+    in
+    assert (contains "2 replacements" all);
+    assert (read_file p = "let a = 7\nlet b = 42\nlet c = 7\n");
+
+    (* 4. Indentation mismatch gives near-match hint *)
+    let miss =
+      Tool.dispatch edit
+        (Yojson.Safe.to_string (`Assoc [
+          "path", `String p; "old_string", `String "   let b = 42"; "new_string", `String "let b = 0"
+        ]))
+    in
+    assert (contains "not found" miss);
+    assert (contains "near line 2" miss);
+
+    (* 5. Empty old_string and identical strings rejected *)
+    let empty_err =
+      Tool.dispatch edit
+        (Yojson.Safe.to_string (`Assoc [
+          "path", `String p; "old_string", `String ""; "new_string", `String "x"
+        ]))
+    in
+    assert (contains "must not be empty" empty_err);
+    let noop_err =
+      Tool.dispatch edit
+        (Yojson.Safe.to_string (`Assoc [
+          "path", `String p; "old_string", `String "let b = 42"; "new_string", `String "let b = 42"
+        ]))
+    in
+    assert (contains "identical" noop_err);
+
+    (* 6. Binary file rejected *)
+    let bin_p = Filename.concat dir "blob.bin" in
+    write_txt bin_p "abc\000def";
+    let bin_err =
+      Tool.dispatch edit
+        (Yojson.Safe.to_string (`Assoc [
+          "path", `String bin_p; "old_string", `String "abc"; "new_string", `String "xyz"
+        ]))
+    in
+    assert (contains "binary" bin_err)
+  )
+
+let%test_unit "read_file_windowed_and_guards" =
+  with_temp_dir "caravan_read" (fun dir ->
+    let rf = Tool.Tool (module CaravanTools.Read_file.Read_file) in
+    let p = Filename.concat dir "lines.txt" in
+    let lines = List.init 10 (fun i -> Printf.sprintf "row_%d" (i + 1)) in
+    write_txt p (String.concat "\n" lines ^ "\n");
+    let contains needle hay = Re.execp (Re.compile (Re.str needle)) hay in
+
+    (* Sliced read with offset + limit *)
+    let slice =
+      Tool.dispatch rf
+        (Yojson.Safe.to_string (`Assoc [
+          "path", `String p; "offset", `Int 4; "limit", `Int 3
+        ]))
+    in
+    assert (contains "  4 | row_4" slice);
+    assert (contains "  6 | row_6" slice);
+    assert (not (contains "row_3" slice));
+    assert (not (contains "row_7" slice));
+    assert (contains "Showing lines 4-6 of 10" slice);
+    assert (contains "offset=7" slice);
+
+    (* Out-of-range offset *)
+    let oob =
+      Tool.dispatch rf
+        (Yojson.Safe.to_string (`Assoc ["path", `String p; "offset", `Int 99]))
+    in
+    assert (contains "exceeds file length" oob);
+
+    (* Binary file rejected *)
+    let bin_p = Filename.concat dir "img.bin" in
+    write_txt bin_p "hdr\000data";
+    let bin_res =
+      Tool.dispatch rf (Yojson.Safe.to_string (`Assoc ["path", `String bin_p]))
+    in
+    assert (contains "binary" bin_res);
+
+    (* Directory rejected cleanly *)
+    let dir_res =
+      Tool.dispatch rf (Yojson.Safe.to_string (`Assoc ["path", `String dir]))
+    in
+    assert (contains "is a directory" dir_res)
+  )
+
+let%test_unit "glob_and_recursive_grep" =
+  with_temp_dir "caravan_search" (fun dir ->
+    write_txt (Filename.concat dir ".gitignore") "*.tmp\nignored_dir/\n";
+    write_txt (Filename.concat dir "src/alpha.ml") "let hello = 1\nlet world = 2\nlet hello_two = 3\n";
+    write_txt (Filename.concat dir "src/beta.mli") "val hello : int\n";
+    write_txt (Filename.concat dir "src/scratch.tmp") "let hello = ignored\n";
+    write_txt (Filename.concat dir "ignored_dir/skip.ml") "let hello = ignored\n";
+    write_txt (Filename.concat dir "_build/gen.ml") "let hello = build_ignored\n";
+    write_txt (Filename.concat dir "src/data.bin") "hello\000binary";
+
+    let glob = Tool.Tool (module CaravanTools.Glob.Glob) in
+    let grep = Tool.Tool (module CaravanTools.Grep.Grep) in
+    let contains needle hay = Re.execp (Re.compile (Re.str needle)) hay in
+
+    (* Glob finds .ml/.mli and respects .gitignore + default_ignored_dirs *)
+    let g_res =
+      Tool.dispatch glob
+        (Yojson.Safe.to_string (`Assoc ["pattern", `String "**/*.{ml,mli}"; "path", `String dir]))
+    in
+    assert (contains "src/alpha.ml" g_res);
+    assert (contains "src/beta.mli" g_res);
+    assert (not (contains "skip.ml" g_res));
+    assert (not (contains "gen.ml" g_res));
+
+    (* Recursive grep with glob filter, case-insensitive, and context lines *)
+    let r_res =
+      Tool.dispatch grep
+        (Yojson.Safe.to_string (`Assoc [
+          "pattern", `String "HELLO";
+          "path", `String dir;
+          "glob", `String "*.ml";
+          "case_insensitive", `Bool true;
+          "context", `Int 1
+        ]))
+    in
+    assert (contains "alpha.ml:1:let hello = 1" r_res);
+    assert (contains "alpha.ml-2-let world = 2" r_res);
+    assert (contains "alpha.ml:3:let hello_two = 3" r_res);
+    assert (not (contains "beta.mli" r_res));
+    assert (not (contains "scratch.tmp" r_res));
+    assert (not (contains "data.bin" r_res))
+  )
+
+let%test_unit "bash_eio_timeout_cwd_and_cap" =
+  with_temp_dir "caravan_bash" (fun dir ->
+    let bash = Tool.Tool (module CaravanTools.Bash.Bash) in
+    let contains needle hay = Re.execp (Re.compile (Re.str needle)) hay in
+    Eio_main.run (fun env ->
+      Effects.with_env env (fun () ->
+        (* 1. cwd option works without mutating parent cwd *)
+        let cwd_res =
+          Tool.dispatch bash
+            (Yojson.Safe.to_string (`Assoc [
+              "command", `String "pwd"; "cwd", `String dir
+            ]))
+        in
+        assert (contains (Filename.basename dir) cwd_res);
+
+        (* 2. Timeout terminates hung command promptly *)
+        let t0 = Unix.gettimeofday () in
+        let to_res =
+          Tool.dispatch bash
+            (Yojson.Safe.to_string (`Assoc [
+              "command", `String "sleep 10"; "timeout_s", `Int 1
+            ]))
+        in
+        let elapsed = Unix.gettimeofday () -. t0 in
+        assert (contains "[timed out after 1s]" to_res);
+        assert (elapsed < 5.0);
+
+        (* 3. Huge output is capped with head+tail and spilled to temp log *)
+        let big_res =
+          Tool.dispatch bash
+            (Yojson.Safe.to_string (`Assoc [
+              "command", `String "python3 -c 'print(\"A\"*25000)' 2>/dev/null || printf '%25000s' '' | tr ' ' A"
+            ]))
+        in
+        assert (contains "bytes omitted" big_res);
+        assert (String.length big_res < 20_000)
+      )))

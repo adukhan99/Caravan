@@ -127,6 +127,8 @@ let make_session ~net ~clock ~provider_name ~model ~base_url ~system =
   let sess =
     Session.create ~tools model provider
     |> (fun s -> Session.set_context_window s (Some capability.Capability.context_window))
+    |> (fun s -> Session.set_max_tool_output_len s
+                   (Some (Capability.recommended_tool_output_len capability)))
   in
   let replace =
     Config.get_bool_opt (Some "CARAVAN_SYSTEM_REPLACE") "system_replace"
@@ -238,6 +240,63 @@ let print_providers_table active =
 
 (* ── Slash command handling ───────────────────────────────────────────── *)
 
+(** Run [f ()] inside an Eio fiber raced against [SIGINT] delivered via a
+    non-blocking self-pipe. Pressing Ctrl-C during a stream or tool call
+    cancels the active fiber cleanly (tearing down HTTP streams and Eio
+    subprocesses) and returns [Error `Interrupted] instead of killing
+    the REPL. *)
+let with_cancellable_turn f =
+  let (sig_r, sig_w) = Unix.pipe ~cloexec:true () in
+  Unix.set_nonblock sig_w;
+  let wake_byte = Bytes.make 1 'x' in
+  let prev =
+    Sys.signal Sys.sigint
+      (Sys.Signal_handle (fun _ ->
+         try ignore (Unix.single_write sig_w wake_byte 0 1) with _ -> ()))
+  in
+  Fun.protect
+    ~finally:(fun () ->
+      ignore (Sys.signal Sys.sigint prev);
+      (try Unix.close sig_r with _ -> ());
+      (try Unix.close sig_w with _ -> ()))
+    (fun () ->
+       Eio.Fiber.first
+         (fun () ->
+            Eio_unix.await_readable sig_r;
+            Error `Interrupted)
+         (fun () -> Ok (f ())))
+
+(** If stdin is piped (not a TTY), read up to 512 KiB and attach it as
+    context ahead of [prompt]. Enables [git diff | caravan run "review"]. *)
+let attach_piped_stdin prompt =
+  if Unix.isatty Unix.stdin then prompt
+  else
+    let max_bytes = 512 * 1024 in
+    let buf = Buffer.create 4096 in
+    let chunk = Bytes.create 4096 in
+    let truncated = ref false in
+    (try
+       let rec read () =
+         let n = input stdin chunk 0 (Bytes.length chunk) in
+         if n > 0 then begin
+           let cur = Buffer.length buf in
+           if cur < max_bytes then begin
+             let take = min n (max_bytes - cur) in
+             Buffer.add_subbytes buf chunk 0 take;
+             if take < n then truncated := true
+           end else
+             truncated := true;
+           read ()
+         end
+       in
+       read ()
+     with _ -> ());
+    let data = String.trim (Buffer.contents buf) in
+    if data = "" then prompt
+    else
+      let note = if !truncated then "\n[... stdin truncated at 512 KiB ...]" else "" in
+      Printf.sprintf "<stdin>\n%s%s\n</stdin>\n\n%s" data note prompt
+
 let cmd_agent net clock st rest =
     let task = String.concat " " rest |> String.trim in
     if task = "" then usage "/agent" "<task description>"
@@ -254,15 +313,20 @@ let cmd_agent net clock st rest =
       in
       (try
         let stream_enabled = Config.get_stream () in
-        let result =
-          with_permissions (fun () ->
-            if stream_enabled then
-              Agent.run_stream ~on_turn ~on_step net clock st.session task ~on_token
-            else
-              Agent.run ~on_turn ~on_step net clock st.session task)
+        let outcome =
+          with_cancellable_turn (fun () ->
+            with_permissions (fun () ->
+              if stream_enabled then
+                Agent.run_stream ~on_turn ~on_step net clock st.session task ~on_token
+              else
+                Agent.run ~on_turn ~on_step net clock st.session task))
         in
-        match result with
-        | Ok (new_sess, res) ->
+        match outcome with
+        | Error `Interrupted ->
+          ignore (Session.save_checkpoint st.session);
+          print_newline ();
+          println_ansi (yellow "  ⊘ interrupted — checkpoint saved")
+        | Ok (Ok (new_sess, res)) ->
           st.session <- new_sess;
           ignore (Session.save_checkpoint new_sess);
           print_newline ();
@@ -272,7 +336,7 @@ let cmd_agent net clock st rest =
             print_newline ()
           end;
           println_ansi (dim ("  " ^ Monitor.format_usage res))
-        | Error e ->
+        | Ok (Error e) ->
           ignore (Session.save_checkpoint st.session);
           Trace.error "repl-agent" "%s" e;
           println_ansi (red (Printf.sprintf "  ✗ agent: %s" e))
@@ -1298,30 +1362,37 @@ let repl net clock st =
        | None -> ());
       (try
         let stream_enabled = Config.get_stream () in
-        let (new_sess, result) =
-          with_permissions (fun () ->
-            if stream_enabled then
-              Session.turn_stream net clock st.session line ~on_token
-            else
-              Session.turn net clock st.session line)
+        let outcome =
+          with_cancellable_turn (fun () ->
+            with_permissions (fun () ->
+              if stream_enabled then
+                Session.turn_stream net clock st.session line ~on_token
+              else
+                Session.turn net clock st.session line))
         in
-        st.session <- new_sess;
-        ignore (Session.save_checkpoint new_sess);
-        (match result.usage with
-         | Some u ->
-           st.total_tokens_in  <- st.total_tokens_in + u.prompt_tokens;
-           st.total_tokens_out <- st.total_tokens_out + u.completion_tokens
-         | None -> ());
-        if not stream_enabled then begin
-          if is_tty then
-            println_ansi (Printf.sprintf "\n%s" (bold (green "Assistant:")));
-          println_ansi (render_markdown result.value.content)
-        end;
-        if is_tty then begin
-          print_newline ();
-          println_ansi (dim ("  " ^ Monitor.format_usage result))
-        end;
-        if not is_tty && stream_enabled then print_newline ()
+        match outcome with
+        | Error `Interrupted ->
+          ignore (Session.save_checkpoint st.session);
+          if is_tty then print_newline ();
+          println_ansi (yellow "  ⊘ interrupted — back at prompt")
+        | Ok (new_sess, result) ->
+          st.session <- new_sess;
+          ignore (Session.save_checkpoint new_sess);
+          (match result.usage with
+           | Some u ->
+             st.total_tokens_in  <- st.total_tokens_in + u.prompt_tokens;
+             st.total_tokens_out <- st.total_tokens_out + u.completion_tokens
+           | None -> ());
+          if not stream_enabled then begin
+            if is_tty then
+              println_ansi (Printf.sprintf "\n%s" (bold (green "Assistant:")));
+            println_ansi (render_markdown result.value.content)
+          end;
+          if is_tty then begin
+            print_newline ();
+            println_ansi (dim ("  " ^ Monitor.format_usage result))
+          end;
+          if not is_tty && stream_enabled then print_newline ()
       with exn ->
         ignore (Session.save_checkpoint st.session);
         if is_tty then print_newline ();
@@ -1366,7 +1437,7 @@ let run_repl model_cli provider_cli base_url_cli system verbose =
   if is_tty && Config.is_first_run () then
     println_ansi (yellow "  First time here? Run 'caravan init' for guided setup.\n");
   Eio_main.run (fun env ->
-    Effects.with_net env#net @@ fun () ->
+    Effects.with_env env @@ fun () ->
     let provider = resolve_provider_or_exit ~provider_name ~model ~base_url in
     let sess = make_session ~net:env#net ~clock:env#clock
         ~provider_name ~model ~base_url ~system in
@@ -1411,9 +1482,10 @@ let run_agent model_cli provider_cli base_url_cli system max_turns quiet json_ou
   let (provider_name, model, base_url) =
     resolve_cli_spec ~provider_cli ~model_cli ~base_url_cli
   in
+  let task = attach_piped_stdin task in
   let exit_code = ref 0 in
   Eio_main.run (fun env ->
-    Effects.with_net env#net @@ fun () ->
+    Effects.with_env env @@ fun () ->
     let sess = make_session ~net:env#net ~clock:env#clock
         ~provider_name ~model ~base_url ~system in
     let config =
@@ -1508,11 +1580,12 @@ let run_cmd =
 let run_complete model_cli provider_cli base_url_cli system verbose prompt_text =
   init_plugins ();
   let _transcript = setup_frontend ~verbose () in
+  let prompt_text = attach_piped_stdin prompt_text in
   let (provider_name, model, base_url) =
     resolve_cli_spec ~provider_cli ~model_cli ~base_url_cli
   in
   Eio_main.run (fun env ->
-    Effects.with_net env#net @@ fun () ->
+    Effects.with_env env @@ fun () ->
     let sess = make_session ~net:env#net ~clock:env#clock
         ~provider_name ~model ~base_url ~system in
     (try

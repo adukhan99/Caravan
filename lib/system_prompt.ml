@@ -34,6 +34,10 @@ let base () =
    - Work in small verified steps: issue a tool call, read its result, \
    then decide the next step. Prefer checking an assumption over \
    guessing.\n\
+   - Prefer dedicated file tools over shell pipelines: use `glob` and \
+   `grep` to locate files/symbols, `read_file` (with `offset`/`limit` on \
+   large files) to inspect code, and `edit_file` for surgical edits rather \
+   than rewriting whole files with `write_file`.\n\
    - If a tool call errors, read the error, adjust the arguments or \
    approach, and try again. Do not repeat the identical failing call. \
    If you are blocked after a few honest attempts, finish and say \

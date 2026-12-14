@@ -24,6 +24,8 @@
   Permission
   Effects
   Config
+  Diff
+  Path_filter
   Types
   Capability
   System_prompt

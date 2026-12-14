@@ -52,6 +52,11 @@ val core_tool_names : string list
     (non-native tool calling, or a context window under 16k). *)
 val use_core_profile : profile:string -> t -> bool
 
+(** Recommended per-tool-output steady-state retention length in bytes,
+    scaled to [cap.context_window] so frontier models keep diffs and
+    compiler diagnostics intact while tiny local models stay tight. *)
+val recommended_tool_output_len : t -> int
+
 (** Cheap chars/4 token estimate — a compaction trigger, not a billing
     figure.  Slightly over-estimates code and JSON, the safe direction. *)
 val estimate_tokens : string -> int

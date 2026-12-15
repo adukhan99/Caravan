@@ -11,4 +11,4 @@
   uri
   yojson
   re)
- (modules Openai_compatible Ollama Openai Llama_cpp Registry))
+ (modules Openai_compatible Anthropic Ollama Openai Llama_cpp Registry))

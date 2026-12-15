@@ -100,29 +100,33 @@ let live_tools ~host (configs : Config.subagent_config list) =
     | Some realm -> Plugin_host.realm_tools host ~realm
     | None -> []
 
-(** Build the delegate tool from config, if subagents are declared and
-    enabled. Returns [None] (and logs why) otherwise. *)
-let delegate_tool ~net ~clock ~host ~(registered_tools : Tool.packed_tool list) () =
+(** Build the delegate tool from user [[subagents]] config merged with
+    built-in presets ([explore], [worker]) when [provider]/[model] are given.
+    User-declared entries override built-in presets on name collision. *)
+let delegate_tool ~net ~clock ~host ?provider ?model ~(registered_tools : Tool.packed_tool list) () =
   let configs = Config.get_subagents () in
-  if configs = [] then None
-  else if not (enabled ()) then begin
-    Trace.log "info"
-      "subagents: %d configured but enable_subagents is false — delegate tool not offered"
-      (List.length configs);
+  if not (enabled ()) then begin
+    Trace.log "info" "subagents: enable_subagents is false — delegate tool not offered";
     None
   end else begin
-    let specs =
+    let user_specs =
       List.filter_map (fun cfg ->
         match build_spec ~registered_tools cfg with
         | Ok spec -> Some spec
         | Error reason -> Trace.log "warn" "subagents: %s — skipped" reason; None
       ) configs
     in
-    if specs = [] then begin
-      Trace.log "warn" "subagents: none of the %d configured entries were usable"
-        (List.length configs);
-      None
-    end else begin
+    let user_names = List.map (fun (s : Subagent.subagent_spec) -> s.name) user_specs in
+    let presets =
+      match provider, model with
+      | Some p, Some m ->
+        Subagent.builtin_presets ~provider:p ~model:m ~registered_tools
+        |> List.filter (fun (s : Subagent.subagent_spec) -> not (List.mem s.name user_names))
+      | _ -> []
+    in
+    let specs = user_specs @ presets in
+    if specs = [] then None
+    else begin
       Trace.log "info" "subagents: delegate tool enabled with %d worker(s): %s"
         (List.length specs)
         (String.concat ", " (List.map (fun (s : Subagent.subagent_spec) -> s.name) specs));
@@ -133,9 +137,9 @@ let delegate_tool ~net ~clock ~host ~(registered_tools : Tool.packed_tool list) 
   end
 
 (** Session tool set: static + MCP tools plus the delegate tool when
-    configured. Call inside [Eio_main.run]. *)
-let session_tools ~net ~clock ~host base_tools =
-  match delegate_tool ~net ~clock ~host ~registered_tools:base_tools () with
+    enabled. Call inside [Eio_main.run]. *)
+let session_tools ~net ~clock ~host ?provider ?model base_tools =
+  match delegate_tool ~net ~clock ~host ?provider ?model ~registered_tools:base_tools () with
   | Some d -> base_tools @ [d]
   | None -> base_tools
 

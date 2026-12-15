@@ -1035,12 +1035,39 @@ let log_dir () = Filename.concat (caravan_dir ()) "logs"
 let get_transcript_enabled () =
   get_bool_opt (Some "CARAVAN_TRANSCRIPT") "transcript" |> Option.value ~default:true
 
-(** Tool permission mode: "auto" (allow all), "ask" (prompt for mutating
-    tools), "readonly" (deny mutating tools). Default "auto". *)
+(** Tool permission mode: "auto" (allow all), "accept-edits" (auto-allow
+    file edits, prompt on shell/MCP), "ask" (prompt for mutating tools),
+    "plan" (read-only planning), "readonly" (deny mutating tools). Default "auto". *)
 let get_permission_mode () =
   get_string_opt (Some "CARAVAN_PERMISSIONS") "permissions"
   |> Option.value ~default:"auto"
   |> String.lowercase_ascii
+
+(** Parse [[permission_rules]] / [[permissions]] allow, ask, and deny pattern
+    lists from config.toml (and project-local .caravan/settings.toml if present). *)
+let get_permission_rules () : (string list * string list * string list) =
+  let read_lists toml =
+    match toml with
+    | None -> ([], [], [])
+    | Some t ->
+      let get_arr key =
+        try
+          match Otoml.find_opt t (Otoml.get_array Otoml.get_string) ["permission_rules"; key] with
+          | Some items -> items
+          | None -> []
+        with _ -> []
+      in
+      (get_arr "allow", get_arr "ask", get_arr "deny")
+  in
+  let (g_allow, g_ask, g_deny) = read_lists (get_ast ()) in
+  let local_toml =
+    let p = Filename.concat ".caravan" "settings.toml" in
+    if Sys.file_exists p && not (Sys.is_directory p) then
+      (try Some (Otoml.Parser.from_file p) with _ -> None)
+    else None
+  in
+  let (l_allow, l_ask, l_deny) = read_lists local_toml in
+  (g_allow @ l_allow, g_ask @ l_ask, g_deny @ l_deny)
 
 (** Agent turn budget (CLI flag > env > TOML > default 24).  Raised
     from 10 once C4 made the ceiling actually enforceable: weak models
@@ -1264,7 +1291,7 @@ let settings : setting list = [
   { key = "tool_profile"; kind = Enum ["auto"; "core"; "full"]; scope = New_session;
     doc = "Tool surface exposed to the model"; default = "auto";
     env = Some "CARAVAN_TOOL_PROFILE" };
-  { key = "permissions"; kind = Enum ["auto"; "ask"; "readonly"]; scope = Live;
+  { key = "permissions"; kind = Enum ["auto"; "accept-edits"; "ask"; "plan"; "readonly"]; scope = Live;
     doc = "Mutating-tool policy"; default = "auto";
     env = Some "CARAVAN_PERMISSIONS" };
   { key = "provider_retry"; kind = Enum ["off"; "low"; "medium"; "high"];

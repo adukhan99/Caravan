@@ -66,3 +66,12 @@ val estimate_message_tokens : Types.chat_message -> int
 
 (** Sum of {!estimate_message_tokens} over a history. *)
 val estimate_history_tokens : Types.chat_message list -> int
+
+(** Estimate indicative USD cost for [usage] on [model] (accounting for
+    discounted cached input tokens when present), or [None] for local or
+    unlisted models. *)
+val estimate_cost_usd : model:string -> Types.usage -> float option
+
+(** Return [(estimated_tokens, context_window, percent_used)] for [msgs]
+    against [model]'s capability window. *)
+val context_fill : model:string -> Types.chat_message list -> int * int * float

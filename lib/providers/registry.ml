@@ -67,8 +67,8 @@ let entries : entry list = [
     key_env = Some "ANTHROPIC_API_KEY"; requires_key = true;
     default_model = "claude-sonnet-5";
     model_hints = ["claude-haiku-4-5"; "claude-sonnet-5"; "claude-opus-5"];
-    notes = "Anthropic Claude via its OpenAI-compatible endpoint. \
-             Hardcoded ladders drift: `caravan models` is authoritative." };
+    notes = "Anthropic Claude via native /v1/messages with explicit prompt caching \
+             (cache_control) and native SSE tool/thinking streaming." };
 
   { name = "groq"; aliases = []; kind = Cloud;
     base_url = "https://api.groq.com/openai/v1";
@@ -192,6 +192,9 @@ let make_provider ?base_url ?api_key ?(model : string option) name : packed_prov
      | "ollama" ->
        (* Keep Ollama's URL normalisation (adds /v1 when missing). *)
        Ollama.make_provider ~base_url ~model ()
+     | "anthropic" ->
+       (* Native /v1/messages with explicit prompt-cache breakpoints. *)
+       Anthropic.make_provider ~base_url ?api_key ~model ()
      | _ ->
        Openai_compatible.make_provider
          ~provider_name:e.name ~base_url ?api_key ~model ())

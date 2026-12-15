@@ -156,8 +156,11 @@ async function refreshMeta() {
   try {
     const r = await fetch('/api/state');
     const s = await r.json();
+    let extra = ' · ctx ' + Math.round(s.ctx_pct || 0) + '%';
+    if (s.cache_pct > 0) extra += ' · cache ' + s.cache_pct + '%';
+    if (s.cost_usd >= 0.001) extra += ' · ~$' + s.cost_usd.toFixed(3);
     document.getElementById('meta').textContent =
-      s.provider + '/' + s.model + ' · ▲' + s.tokens_in + ' ▼' + s.tokens_out + ' tok';
+      s.provider + '/' + s.model + ' · ▲' + s.tokens_in + ' ▼' + s.tokens_out + ' tok' + extra;
   } catch (e) {}
 }
 
@@ -167,42 +170,64 @@ document.getElementById('f').addEventListener('submit', async (ev) => {
   if (!text) return;
   q.value = '';
   add('user', text);
-  const wait = add('bot', '');
-  wait.innerHTML = '<span class="spin">◐</span>';
+  const toolsBox = document.createElement('div');
+  toolsBox.className = 'tools';
+  toolsBox.style.display = 'none';
+  log.appendChild(toolsBox);
+  const botEl = add('bot', '');
+  botEl.innerHTML = '<span class="spin">◐</span>';
+  let started = false;
   go.disabled = true;
   try {
-    const url = agent.checked ? '/api/agent' : '/api/chat';
-    const key = agent.checked ? 'task' : 'message';
-    const r = await fetch(url, {
+    const r = await fetch('/api/stream', {
       method: 'POST',
       headers: {'content-type': 'application/json'},
-      body: JSON.stringify({[key]: text})
+      body: JSON.stringify({message: text, agent: agent.checked})
     });
-    const j = await r.json();
-    wait.remove();
-    if (j.tools && j.tools.length) {
-      const t = document.createElement('div');
-      t.className = 'tools';
-      j.tools.forEach(x => {
-        const e = document.createElement('div');
-        e.className = 't';
-        e.textContent = x;
-        t.appendChild(e);
-      });
-      log.appendChild(t);
-    }
-    if (j.error) add('err', j.error);
-    else {
-      add('bot', j.reply);
-      if (j.usage) {
-        const u = document.createElement('div');
-        u.className = 'usage';
-        u.textContent = j.usage;
-        log.appendChild(u);
+    const reader = r.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, {stream: true});
+      const frames = buf.split('\n\n');
+      buf = frames.pop();
+      for (const frame of frames) {
+        let evName = 'message', dataStr = '';
+        for (const line of frame.split('\n')) {
+          if (line.startsWith('event: ')) evName = line.slice(7).trim();
+          else if (line.startsWith('data: ')) dataStr += line.slice(6);
+        }
+        if (!dataStr) continue;
+        const payload = JSON.parse(dataStr);
+        if (evName === 'token') {
+          if (!started) { botEl.textContent = ''; started = true; }
+          botEl.textContent += payload.text;
+          window.scrollTo(0, document.body.scrollHeight);
+        } else if (evName === 'tool') {
+          toolsBox.style.display = 'block';
+          const e = document.createElement('div');
+          e.className = 't';
+          e.textContent = payload.label;
+          toolsBox.appendChild(e);
+          window.scrollTo(0, document.body.scrollHeight);
+        } else if (evName === 'done') {
+          if (!started) botEl.textContent = payload.reply || '';
+          if (payload.usage) {
+            const u = document.createElement('div');
+            u.className = 'usage';
+            u.textContent = payload.usage;
+            log.appendChild(u);
+          }
+        } else if (evName === 'error') {
+          if (!started) botEl.remove();
+          add('err', payload.error || 'error');
+        }
       }
     }
   } catch (e) {
-    wait.remove();
+    if (!started) botEl.remove();
     add('err', 'request failed: ' + e);
   }
   go.disabled = false;
@@ -341,8 +366,11 @@ refreshMeta();
 
 type state = {
   mutable session    : Session.t;
+  mutable session_id : string;
   mutable tokens_in  : int;
   mutable tokens_out : int;
+  mutable cached_in  : int;
+  mutable cost_usd   : float;
   provider_name      : string;
   model              : string;
 }
@@ -384,8 +412,71 @@ let record_usage st (result : _ Types.result_with_meta) =
   match result.usage with
   | Some u ->
     st.tokens_in <- st.tokens_in + u.prompt_tokens;
-    st.tokens_out <- st.tokens_out + u.completion_tokens
+    st.tokens_out <- st.tokens_out + u.completion_tokens;
+    st.cached_in <- st.cached_in + Option.value ~default:0 u.cached_tokens;
+    (match Capability.estimate_cost_usd ~model:result.model u with
+     | Some usd -> st.cost_usd <- st.cost_usd +. usd
+     | None -> ())
   | None -> ()
+
+let sse_frame event json =
+  Printf.sprintf "event: %s\ndata: %s\n\n" event (Yojson.Safe.to_string json)
+
+let handle_stream ~sw ~proc_mgr st net clock ~agent_mode text =
+  let (r, w) = Eio.Process.pipe ~sw proc_mgr in
+  let emit event json =
+    try Eio.Flow.copy_string (sse_frame event json) w with _ -> ()
+  in
+  Eio.Fiber.fork ~sw (fun () ->
+    Fun.protect
+      ~finally:(fun () -> try Eio.Flow.close w with _ -> ())
+      (fun () ->
+         let sink = function
+           | Trace.Tool_call_start { name; args } ->
+             let preview = if String.length args > 80 then String.sub args 0 80 ^ "…" else args in
+             emit "tool" (`Assoc [("label", `String (Printf.sprintf "%s %s" name preview))])
+           | Trace.Subagent_start { name; task } ->
+             let preview = if String.length task > 80 then String.sub task 0 80 ^ "…" else task in
+             emit "tool" (`Assoc [("label", `String (Printf.sprintf "subagent %s: %s" name preview))])
+           | _ -> ()
+         in
+         let on_token tok = emit "token" (`Assoc [("text", `String tok)]) in
+         try
+           Trace.with_sink sink (fun () ->
+             Effects.run_with_effects
+               ~permission_policy:(web_permission_policy (Session.tools st.session) ()) @@ fun () ->
+             if agent_mode then
+               match Agent.run_stream net clock st.session text ~on_token with
+               | Ok (sess', res) ->
+                 st.session <- sess';
+                 record_usage st res;
+                 ignore (Session_store.save ~id:st.session_id ~provider_name:st.provider_name sess');
+                 emit "done" (`Assoc [
+                   ("reply", `String res.Types.value.Types.content);
+                   ("usage", `String (Monitor.format_usage res));
+                 ])
+               | Error e ->
+                 emit "error" (`Assoc [("error", `String e)])
+             else begin
+               let (sess', res) = Session.turn_stream net clock st.session text ~on_token in
+               st.session <- sess';
+               record_usage st res;
+               ignore (Session_store.save ~id:st.session_id ~provider_name:st.provider_name sess');
+               emit "done" (`Assoc [
+                 ("reply", `String res.Types.value.Types.content);
+                 ("usage", `String (Monitor.format_usage res));
+               ])
+             end)
+         with exn ->
+           emit "error" (`Assoc [("error", `String (Caravan_error.humanize exn))])));
+  let headers =
+    Http.Header.of_list [
+      ("content-type", "text/event-stream; charset=utf-8");
+      ("cache-control", "no-cache");
+      ("connection", "keep-alive");
+    ]
+  in
+  Cohttp_eio.Server.respond ~headers ~status:`OK ~body:(r :> Cohttp_eio.Body.t) ()
 
 (** Run [f] capturing tool-trace lines for the response payload. *)
 let with_captured_tools f =
@@ -497,19 +588,35 @@ let config_snapshot () =
     ("subagents", `List subagents);
   ]
 
-let callback st net clock _conn request body =
+let callback ~sw ~proc_mgr st net clock _conn request body =
   let path = Http.Request.resource request in
   let meth = Http.Request.meth request in
   match meth, path with
   | `GET, "/" -> html_response ()
   | `GET, "/api/state" ->
+    let (_, _, ctx_pct) =
+      Capability.context_fill ~model:st.model (Session.history_for_llm st.session)
+    in
+    let cache_pct =
+      if st.cached_in > 0 && st.tokens_in > 0 then (100 * st.cached_in) / st.tokens_in else 0
+    in
     json_response (`Assoc [
-      ("provider",   `String st.provider_name);
-      ("model",      `String st.model);
-      ("tokens_in",  `Int st.tokens_in);
-      ("tokens_out", `Int st.tokens_out);
+      ("session_id",  `String st.session_id);
+      ("provider",    `String st.provider_name);
+      ("model",       `String st.model);
+      ("tokens_in",   `Int st.tokens_in);
+      ("tokens_out",  `Int st.tokens_out);
+      ("ctx_pct",     `Float ctx_pct);
+      ("cache_pct",   `Int cache_pct);
+      ("cost_usd",    `Float st.cost_usd);
       ("permissions", `String (Config.get_permission_mode ()));
     ])
+  | `GET, "/api/sessions" ->
+    let items =
+      Session_store.list ()
+      |> List.map Session_store.yojson_of_meta
+    in
+    json_response (`Assoc [("sessions", `List items)])
   | `GET, "/api/config" -> json_response (config_snapshot ())
   | `POST, "/api/config" ->
     let raw = read_body body in
@@ -607,6 +714,19 @@ let callback st net clock _conn request body =
      with _ ->
        json_response ~status:`Bad_request
          (`Assoc [("error", `String "expected {\"name\":\"…\"}")]))
+  | `POST, "/api/stream" ->
+    let raw = read_body body in
+    (try
+       let json = Yojson.Safe.from_string raw in
+       let open Yojson.Safe.Util in
+       let agent_mode = json |> member "agent" |> to_bool_option |> Option.value ~default:false in
+       (match json |> member "message" |> to_string_option with
+        | Some text when String.trim text <> "" ->
+          handle_stream ~sw ~proc_mgr st net clock ~agent_mode text
+        | _ ->
+          json_response ~status:`Bad_request (`Assoc [("error", `String "missing 'message' field")]))
+     with exn ->
+       json_response ~status:`Bad_request (`Assoc [("error", `String (Caravan_error.humanize exn))]))
   | `POST, ("/api/chat" | "/api/agent") ->
     let agent_mode = path = "/api/agent" in
     let raw = read_body body in
@@ -630,14 +750,24 @@ let serve ~port ~provider_name ~model ~make_session =
   Effects.with_env env @@ fun () ->
   Eio.Switch.run @@ fun sw ->
   let session = make_session env in
-  let st = { session; tokens_in = 0; tokens_out = 0; provider_name; model } in
+  let st = {
+    session;
+    session_id = Session_store.generate_id ();
+    tokens_in = 0;
+    tokens_out = 0;
+    cached_in = 0;
+    cost_usd = 0.0;
+    provider_name;
+    model;
+  } in
   let socket =
     Eio.Net.listen ~sw ~backlog:16 ~reuse_addr:true env#net
       (`Tcp (Eio.Net.Ipaddr.V4.loopback, port))
   in
   let server =
     Cohttp_eio.Server.make ()
-      ~callback:(fun conn req body -> callback st env#net env#clock conn req body)
+      ~callback:(fun conn req body ->
+        callback ~sw ~proc_mgr:env#process_mgr st env#net env#clock conn req body)
   in
   Ui.println_ansi (Ui.green (Printf.sprintf "  ☾ Caravan web UI listening on http://127.0.0.1:%d" port));
   Ui.println_ansi (Ui.dim "    (localhost only — Ctrl-C to stop)");

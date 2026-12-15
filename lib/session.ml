@@ -501,11 +501,13 @@ let rec run_conversations ?max_turns ?on_turn ?on_step net clock sess =
                             finish_reason = Some (done_reason_string reason);
                             turn_count = Some sess'.turn_idx })
 
-let turn net clock sess user_input =
-  let user = user_msg user_input in
+let turn_msg net clock sess user =
   let Memory.Mem ((module M), mem) = sess.memory in
   let sess' = { sess with memory = Memory.Mem ((module M), M.add mem user) } in
   run_conversations net clock sess'
+
+let turn net clock sess user_input =
+  turn_msg net clock sess (user_msg user_input)
 
 let rec run_conversations_stream ?max_turns ?on_turn ?on_step net clock sess ~on_token =
   let sess = stabilize sess in
@@ -546,11 +548,13 @@ let rec run_conversations_stream ?max_turns ?on_turn ?on_step net clock sess ~on
                                       finish_reason = Some (done_reason_string reason);
                                       turn_count = Some sess'.turn_idx })
 
-let turn_stream net clock sess user_input ~on_token =
-  let user = user_msg user_input in
+let turn_msg_stream net clock sess user ~on_token =
   let Memory.Mem ((module M), mem) = sess.memory in
   let sess' = { sess with memory = Memory.Mem ((module M), M.add mem user) } in
   run_conversations_stream net clock sess' ~on_token
+
+let turn_stream net clock sess user_input ~on_token =
+  turn_msg_stream net clock sess (user_msg user_input) ~on_token
 
 let export_json sess =
   let Memory.Mem ((module M), mem) = sess.memory in

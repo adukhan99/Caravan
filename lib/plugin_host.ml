@@ -31,22 +31,47 @@ let builtin_tools_builder get_tools config =
             ignore (Plugin.Toolset.register ctx tool))
         (get_tools ()))
 
-(* An MCP server as a component: connect on activation, register the
-   discovered tools, close the server on disposal. Uses the thread-based
-   transport (no Eio handles needed), like the CLI always has. *)
+(* An MCP server as a component: connect on activation (stdio or Streamable
+   HTTP/SSE), register the discovered tools, close on disposal. *)
 let mcp_builder config =
   let name = Option.value ~default:"mcp" (json_string config "name") in
   Plugin.component ~name:("mcp:" ^ name)
     ~inject:[ Plugin.Key.Ex Plugin.Toolset.key ] (fun ctx ->
-      let command =
-        match json_string config "command" with
-        | Some c -> c
-        | None -> failwith (Printf.sprintf "mcp '%s': missing 'command'" name)
+      let transport =
+        Option.value ~default:"stdio" (json_string config "transport")
+        |> String.lowercase_ascii
       in
-      let args = json_strings config "args" in
-      Trace.log "info" "MCP: connecting to '%s' (%s %s)" name command
-        (String.concat " " args);
-      match Mcp.connect name command args with
+      let conn =
+        match transport with
+        | "http" | "sse" | "streamable-http" ->
+          let url =
+            match json_string config "url" with
+            | Some u -> u
+            | None ->
+              match json_string config "command" with
+              | Some u -> u
+              | None -> failwith (Printf.sprintf "mcp '%s': missing 'url'" name)
+          in
+          let headers =
+            match Yojson.Safe.Util.member "headers" config with
+            | `Assoc kvs ->
+              List.filter_map (function (k, `String v) -> Some (k, v) | _ -> None) kvs
+            | _ -> []
+          in
+          Trace.log "info" "MCP: connecting HTTP '%s' (%s)" name url;
+          Mcp.connect_http ~headers name url
+        | _ ->
+          let command =
+            match json_string config "command" with
+            | Some c -> c
+            | None -> failwith (Printf.sprintf "mcp '%s': missing 'command'" name)
+          in
+          let args = json_strings config "args" in
+          Trace.log "info" "MCP: connecting stdio '%s' (%s %s)" name command
+            (String.concat " " args);
+          Mcp.connect name command args
+      in
+      match conn with
       | Error err ->
         Trace.log "error" "MCP: failed to connect to '%s': %s" name err;
         failwith err
@@ -56,7 +81,7 @@ let mcp_builder config =
         Trace.log "info" "MCP: discovered %d tools from '%s'" (List.length tools) name;
         List.iter
           (fun tool_def ->
-            ignore (Plugin.Toolset.register ctx (Mcp.make_packed_tool client tool_def)))
+             ignore (Plugin.Toolset.register ctx (Mcp.make_packed_tool client tool_def)))
           tools)
 
 (* ── Host lifecycle ──────────────────────────────────────────────────── *)
@@ -67,6 +92,7 @@ let create ?builtin_tools () =
   ignore (Plugin.use ctx Plugin.Toolset.provider);
   let builders = Hashtbl.create 8 in
   Hashtbl.replace builders "tools.mcp" mcp_builder;
+  Hashtbl.replace builders "hooks.shell" Hooks.shell_hook_builder;
   (match builtin_tools with
    | Some get -> Hashtbl.replace builders "tools.builtin" (builtin_tools_builder get)
    | None -> ());

@@ -264,3 +264,47 @@ let estimate_message_tokens (msg : Types.chat_message) =
 
 let estimate_history_tokens msgs =
   List.fold_left (fun acc m -> acc + estimate_message_tokens m) 0 msgs
+
+(* ── Indicative pricing (USD per 1M tokens: input, cached_input, output) ─ *)
+
+let pricing_table : (string list * (float * float * float)) list = [
+  (["claude-opus"],      (15.0,  1.5,  75.0));
+  (["claude-sonnet"],    (3.0,   0.3,  15.0));
+  (["claude-haiku"],     (0.8,   0.08,  4.0));
+  (["gpt-4o-mini"],      (0.15,  0.075, 0.6));
+  (["gpt-4o"; "gpt-4.1"],(2.5,   1.25, 10.0));
+  (["gpt-5"],            (1.25,  0.125,10.0));
+  (["o3-mini"; "o4-mini"],(1.1,  0.55,  4.4));
+  (["deepseek-reasoner"],(0.55,  0.14,  2.19));
+  (["deepseek"],         (0.27,  0.07,  1.10));
+  (["gemini-2.5-pro"],   (1.25,  0.31, 10.0));
+  (["gemini-2.0-flash"; "gemini-2.5-flash"], (0.10, 0.025, 0.40));
+  (["grok-3-mini"],      (0.30,  0.075, 0.50));
+  (["grok-3"],           (3.0,   0.75, 15.0));
+]
+
+let estimate_cost_usd ~model (u : Types.usage) =
+  let m = String.lowercase_ascii (String.trim model) in
+  match
+    List.find_opt
+      (fun (pats, _) -> List.exists (fun p -> contains ~needle:p m) pats)
+      pricing_table
+  with
+  | None -> None
+  | Some (_, (in_rate, cached_rate, out_rate)) ->
+    let cached = Option.value ~default:0 u.cached_tokens in
+    let uncached_in = max 0 (u.prompt_tokens - cached) in
+    let usd =
+      (float_of_int uncached_in *. in_rate
+       +. float_of_int cached *. cached_rate
+       +. float_of_int u.completion_tokens *. out_rate)
+      /. 1_000_000.0
+    in
+    Some usd
+
+let context_fill ~model msgs =
+  let cap = lookup model in
+  let used = estimate_history_tokens msgs in
+  let win = max 1 cap.context_window in
+  let pct = 100.0 *. (float_of_int used /. float_of_int win) in
+  (used, win, pct)

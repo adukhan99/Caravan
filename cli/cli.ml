@@ -41,6 +41,8 @@ let render_opts = ref Render.{ streaming = true; quiet = false; verbose = false 
 let renderer_installed = ref false
 
 let permission_mode = ref (Config.get_permission_mode ())
+let prev_non_plan_mode = ref "auto"
+let session_permission_rules : Permission.rule list ref = ref []
 
 (** Install the trace renderer and (if enabled) the JSONL transcript sink.
     Returns the transcript path when one was opened. *)
@@ -52,26 +54,93 @@ let setup_frontend ?(quiet = false) ?(verbose = false) () =
   let is_verbose = verbose || Config.get_spinner_verbose () in
   render_opts := Render.{ streaming = Config.get_stream (); quiet; verbose = is_verbose };
   permission_mode := Config.get_permission_mode ();
+  if !permission_mode <> "plan" then prev_non_plan_mode := !permission_mode;
   if Config.get_transcript_enabled () then
     (try Some (Trace.open_transcript ~dir:(Config.log_dir ()))
      with _ -> None)
   else None
 
-(** Run [f] under the active tool-permission policy. *)
-let with_permissions f =
+let config_permission_rules () =
+  let (allows, asks, denies) = Config.get_permission_rules () in
+  let mk effect_ pats =
+    List.map (fun pattern -> Permission.{ effect_; pattern; note = None }) pats
+  in
+  mk Permission.Deny denies @ mk Permission.Ask asks @ mk Permission.Allow allows
+
+(** Interactive approval prompt using [Picker] on a TTY, falling back to
+    [Permission]'s stdin prompt when non-interactive. *)
+let interactive_permission_prompt ~desc ~suggested_pattern =
+  if not (Tty.is_tty ()) then
+    Permission.Deny_action
+  else begin
+    let items = [
+      Picker.item "Allow once" Permission.Allow_once ~hint:"y";
+      Picker.item
+        (Printf.sprintf "Always allow %s (this session)" suggested_pattern)
+        (Permission.Allow_session_pattern suggested_pattern)
+        ~hint:"session rule";
+      Picker.item "Allow all mutating tools (this session)"
+        Permission.Allow_all_session ~hint:"auto";
+      Picker.item "Deny" Permission.Deny_action ~hint:"n";
+    ] in
+    match Picker.select ~title:"Approve tool?" ~footer:desc ~filter:false items with
+    | Some choice -> choice
+    | None -> Permission.Deny_action
+  end
+
+(** Run [f] under the active permission engine, Plugin lifecycle hooks,
+    and optional turn file-snapshot tracker for [/rewind]. *)
+let with_permissions ?tools ?file_snapshots f =
+  let tools = match tools with Some ts -> ts | None -> all_tools () in
   let is_mutating name =
-    match Tool.find_tool (all_tools ()) name with
+    match Tool.find_tool tools name with
     | Some t -> Tool.is_mutating_packed t
     | None -> true
   in
   let describe_action name args =
-    match Tool.find_tool (all_tools ()) name with
+    match Tool.find_tool tools name with
     | Some t -> Tool.describe_action_packed t args
     | None -> Printf.sprintf "Use tool '%s'" name
   in
-  Effects.run_with_effects
-    ~permission_policy:(Permission.policy_of_mode ~is_mutating ~describe_action !permission_mode)
-    f
+  let mode =
+    Option.value ~default:Permission.Auto (Permission.mode_of_string !permission_mode)
+  in
+  let permission_policy =
+    Permission.policy_of_engine
+      ~rules:(config_permission_rules ())
+      ~session_rules:session_permission_rules
+      ~on_prompt:interactive_permission_prompt
+      ~on_deny:(fun reason -> Trace.log "warn" "%s" reason)
+      ~is_mutating
+      ~describe_action
+      mode
+  in
+  let host_ctx = Plugin_host.context (Lazy.force host) in
+  let on_exec tool_name args =
+    match Hooks.run_pre_tool host_ctx ~tool_name ~args with
+    | Hooks.Block reason ->
+      Trace.log "warn" "Hook blocked '%s': %s" tool_name reason;
+      Printf.sprintf "Blocked by hook: %s" reason
+    | Hooks.Allow ->
+      (* Capture pre-modification state for /rewind before the first edit
+         to each target path in this turn. *)
+      (match file_snapshots, Rewind.target_path_of_tool ~tool_name ~args_json:args with
+       | Some tbl, Some path when not (Hashtbl.mem tbl path) ->
+         (match Rewind.snapshot_file path with
+          | Some st -> Hashtbl.replace tbl path st
+          | None -> ())
+       | _ -> ());
+      let t0 = Unix.gettimeofday () in
+      let output =
+        match Tool.find_tool tools tool_name with
+        | Some packed -> Tool.execute_packed packed args
+        | None -> Printf.sprintf "Tool '%s' not found." tool_name
+      in
+      let duration_s = Unix.gettimeofday () -. t0 in
+      Hooks.run_post_tool host_ctx ~tool_name ~args ~output ~duration_s;
+      output
+  in
+  Effects.run_with_effects ~permission_policy ~on_exec f
 
 let on_token token =
   print_ansi (green token);
@@ -107,7 +176,9 @@ let resolve_cli_spec ~provider_cli ~model_cli ~base_url_cli =
 let make_session ~net ~clock ~provider_name ~model ~base_url ~system =
   let provider = resolve_provider_or_exit ~provider_name ~model ~base_url in
   Plugin_host.set_provider (Lazy.force host) provider;
-  let tools = Subagents.session_tools ~net ~clock ~host:(Lazy.force host) (all_tools ()) in
+  let tools =
+    Subagents.session_tools ~net ~clock ~host:(Lazy.force host) ~provider ~model (all_tools ())
+  in
   let capability = Capability.lookup model in
   (* Tool profile (M1): low-capability models get the core surface —
      every schema is a per-turn context tax, and small models choose
@@ -142,14 +213,22 @@ let make_session ~net ~clock ~provider_name ~model ~base_url ~system =
 
 type repl_state = {
   mutable session          : Session.t;
+  mutable session_id       : string;
+  mutable rewind           : Rewind.t;
   mutable provider_name    : string;
   mutable model            : string;
   mutable provider         : Provider.packed_provider;
   mutable base_url         : string option;
   mutable total_tokens_in  : int;
   mutable total_tokens_out : int;
+  mutable total_cached_in  : int;
+  mutable total_cost_usd   : float;
   mutable pending_nudge    : string option;
 }
+
+let persist_session st =
+  ignore (Session.save_checkpoint st.session);
+  ignore (Session_store.save ~id:st.session_id ~provider_name:st.provider_name st.session)
 
 (** [/help], rendered from [Commands] so it can never fall behind the
     commands the REPL actually accepts. *)
@@ -311,11 +390,19 @@ let cmd_agent net clock st rest =
         st.session <- step_sess;
         ignore (Session.save_checkpoint step_sess)
       in
+      let before_sess = st.session in
+      let turn_files = Hashtbl.create 4 in
+      let record_turn () =
+        let files = Hashtbl.fold (fun k v acc -> (k, v) :: acc) turn_files [] in
+        let label = Printf.sprintf "/agent %s" (truncate_visible task 50) in
+        st.rewind <- Rewind.push st.rewind ~label ~session:before_sess ~files;
+        persist_session st
+      in
       (try
         let stream_enabled = Config.get_stream () in
         let outcome =
           with_cancellable_turn (fun () ->
-            with_permissions (fun () ->
+            with_permissions ~tools:(Session.tools st.session) ~file_snapshots:turn_files (fun () ->
               if stream_enabled then
                 Agent.run_stream ~on_turn ~on_step net clock st.session task ~on_token
               else
@@ -323,12 +410,12 @@ let cmd_agent net clock st rest =
         in
         match outcome with
         | Error `Interrupted ->
-          ignore (Session.save_checkpoint st.session);
+          record_turn ();
           print_newline ();
-          println_ansi (yellow "  ⊘ interrupted — checkpoint saved")
+          println_ansi (yellow "  ⊘ interrupted — checkpoint saved (use /rewind to undo edits)")
         | Ok (Ok (new_sess, res)) ->
           st.session <- new_sess;
-          ignore (Session.save_checkpoint new_sess);
+          record_turn ();
           print_newline ();
           println_ansi (rule ~title:"Result" ());
           if String.trim res.value.content <> "" then begin
@@ -337,11 +424,11 @@ let cmd_agent net clock st rest =
           end;
           println_ansi (dim ("  " ^ Monitor.format_usage res))
         | Ok (Error e) ->
-          ignore (Session.save_checkpoint st.session);
+          record_turn ();
           Trace.error "repl-agent" "%s" e;
           println_ansi (red (Printf.sprintf "  ✗ agent: %s" e))
       with exn ->
-        ignore (Session.save_checkpoint st.session);
+        record_turn ();
         Trace.error "repl-agent" "%s" (Caravan_error.humanize exn);
         println_ansi (red (Printf.sprintf "  ✗ %s" (Caravan_error.humanize exn))))
     end
@@ -416,14 +503,18 @@ let cmd_provider st rest =
 
 let cmd_permissions rest =
     (match rest with
-     | [mode] when List.mem mode ["auto"; "ask"; "readonly"] ->
-       permission_mode := mode;
-       confirm "Permissions → %s" mode
+     | [mode] when Option.is_some (Permission.mode_of_string mode) ->
+       let canonical = Permission.mode_to_string (Option.get (Permission.mode_of_string mode)) in
+       if canonical <> "plan" then prev_non_plan_mode := canonical;
+       permission_mode := canonical;
+       confirm "Permissions → %s" canonical
      | [] when Tty.is_tty () ->
        let modes = [
-         ("auto",     "run every tool without asking");
-         ("ask",      "confirm before each mutating tool");
-         ("readonly", "refuse mutating tools outright");
+         ("auto",         "run every tool without asking (deny rules still enforced)");
+         ("accept-edits", "auto-allow file reads & edits; confirm shell/delegate/MCP");
+         ("ask",          "confirm before each mutating tool (with session rules)");
+         ("plan",         "read-only exploration & planning; mutating tools blocked");
+         ("readonly",     "refuse mutating tools outright");
        ] in
        let items =
          List.map (fun (m, doc) ->
@@ -432,10 +523,24 @@ let cmd_permissions rest =
        in
        (match Picker.select ~title:"Tool permissions" ~filter:false items with
         | None -> ()
-        | Some mode -> permission_mode := mode; confirm "Permissions → %s" mode)
+        | Some mode ->
+          if mode <> "plan" then prev_non_plan_mode := mode;
+          permission_mode := mode;
+          confirm "Permissions → %s" mode)
      | [] ->
        println_ansi (Printf.sprintf "  Permission mode: %s" (bold !permission_mode))
-     | _ -> usage "/permissions" "auto | ask | readonly")
+     | _ -> usage "/permissions" "auto | accept-edits | ask | plan | readonly")
+
+let cmd_plan () =
+  if !permission_mode = "plan" then begin
+    let next = if !prev_non_plan_mode = "plan" then "auto" else !prev_non_plan_mode in
+    permission_mode := next;
+    confirm "Exited Plan Mode → permissions: %s" next
+  end else begin
+    prev_non_plan_mode := !permission_mode;
+    permission_mode := "plan";
+    confirm "Entered Plan Mode (read-only) — run /plan again to execute"
+  end
 
 let cmd_system st rest =
     let text = String.concat " " rest |> String.trim in
@@ -496,21 +601,152 @@ let cmd_export st rest =
      | _ -> usage "/export" "[file]")
 
 let cmd_resume st rest =
-    let path = match rest with [] -> None | [file] -> Some file | _ -> None in
-    (match Session.load_checkpoint ~provider:st.provider ~tools:(Session.tools st.session) ?path () with
-     | Ok sess ->
-       let turns = List.length (Session.history sess) in
-       let resume_note =
-         Printf.sprintf
-           "[Caravan system note]: Previous task execution was interrupted. \
-            The conversation history above contains all completed steps and tool outputs up to turn %d. \
-            Please review the previous tool execution history and resume working on the task."
-           (Session.turn_idx sess)
-       in
-       let sess' = Session.add_messages sess [system_msg resume_note] in
-       st.session <- sess';
-       confirm "Resumed session checkpoint (%d messages, turn %d)" turns (Session.turn_idx sess')
+    let load_by_id id =
+      match Session_store.load ~provider:st.provider ~tools:(Session.tools st.session) id with
+      | Ok (meta, sess) ->
+        st.session <- sess;
+        st.session_id <- meta.id;
+        confirm "Resumed session %s (%d messages, %s)" meta.id meta.message_count meta.title;
+        true
+      | Error _ -> false
+    in
+    match rest with
+    | [arg] when load_by_id arg -> ()
+    | _ ->
+      let path = match rest with [] -> None | [file] -> Some file | _ -> None in
+      (match Session.load_checkpoint ~provider:st.provider ~tools:(Session.tools st.session) ?path () with
+       | Ok sess ->
+         let turns = List.length (Session.history sess) in
+         let resume_note =
+           Printf.sprintf
+             "[Caravan system note]: Previous task execution was interrupted. \
+              The conversation history above contains all completed steps and tool outputs up to turn %d. \
+              Please review the previous tool execution history and resume working on the task."
+             (Session.turn_idx sess)
+         in
+         let sess' = Session.add_messages sess [system_msg resume_note] in
+         st.session <- sess';
+         confirm "Resumed session checkpoint (%d messages, turn %d)" turns (Session.turn_idx sess')
+       | Error e -> println_ansi (red (Printf.sprintf "  ✗ %s" e)))
+
+let cmd_sessions st rest =
+  let resume_meta (meta : Session_store.meta) =
+    match Session_store.load ~provider:st.provider ~tools:(Session.tools st.session) meta.id with
+    | Ok (_, sess) ->
+      st.session <- sess;
+      st.session_id <- meta.id;
+      st.rewind <- Rewind.empty;
+      confirm "Switched to session %s (%d messages) — %s" meta.id meta.message_count meta.title
+    | Error e -> println_ansi (red (Printf.sprintf "  ✗ %s" e))
+  in
+  match rest with
+  | "search" :: (_ :: _ as q_parts) ->
+    let query = String.concat " " q_parts in
+    (match Session_store.Index.search_store ~limit:10 query with
+     | [] -> println_ansi (dim (Printf.sprintf "  No sessions matched '%s'." query))
+     | hits ->
+       if Tty.is_tty () then begin
+         let items =
+           List.map (fun (h : Session_store.Index.hit) ->
+             Picker.item (truncate_visible h.meta.title 54) h.meta
+               ~hint:(Printf.sprintf "%s · %.1f" (Session_store.format_age h.meta.updated_at) h.score)
+               ~detail:h.snippet) hits
+         in
+         match Picker.select ~title:(Printf.sprintf "Search: %s" query) items with
+         | None -> ()
+         | Some meta -> resume_meta meta
+       end else
+         List.iter (fun (h : Session_store.Index.hit) ->
+           println_ansi (Printf.sprintf "  %s  %s  %s"
+             (cyan h.meta.id) (bold h.meta.title) (dim h.snippet))) hits)
+  | ["fork"] ->
+    persist_session st;
+    (match Session_store.fork ~provider:st.provider ~tools:(Session.tools st.session)
+             ~source_id:st.session_id () with
+     | Ok (meta, sess) ->
+       st.session <- sess;
+       st.session_id <- meta.id;
+       confirm "Forked current session → %s" meta.id
      | Error e -> println_ansi (red (Printf.sprintf "  ✗ %s" e)))
+  | ["fork"; source_id] ->
+    (match Session_store.fork ~provider:st.provider ~tools:(Session.tools st.session)
+             ~source_id () with
+     | Ok (meta, sess) ->
+       st.session <- sess;
+       st.session_id <- meta.id;
+       st.rewind <- Rewind.empty;
+       confirm "Forked session %s → %s" source_id meta.id
+     | Error e -> println_ansi (red (Printf.sprintf "  ✗ %s" e)))
+  | [("delete" | "rm"); id] ->
+    (match Session_store.delete id with
+     | Ok () -> confirm "Deleted session %s" id
+     | Error e -> println_ansi (red (Printf.sprintf "  ✗ %s" e)))
+  | [] ->
+    let metas = Session_store.list () in
+    if metas = [] then
+      println_ansi (dim "  No saved sessions yet.")
+    else if Tty.is_tty () then begin
+      let items =
+        List.map (fun (m : Session_store.meta) ->
+          let mark = if m.id = st.session_id then "current · " else "" in
+          Picker.item (truncate_visible m.title 54) m
+            ~hint:(Printf.sprintf "%s%s · %d msgs" mark (Session_store.format_age m.updated_at) m.message_count)
+            ~detail:(Printf.sprintf "%s · %s/%s · %s" m.id m.provider m.model m.cwd)) metas
+      in
+      match Picker.select ~title:"Sessions (Enter to resume)" items with
+      | None -> ()
+      | Some meta -> resume_meta meta
+    end else
+      List.iter (fun (m : Session_store.meta) ->
+        println_ansi (Printf.sprintf "  %s  %-10s  %s"
+          (cyan m.id) (dim (Session_store.format_age m.updated_at)) m.title)) metas
+  | _ -> usage "/sessions" "[search <query> | fork [id] | delete <id>]"
+
+let cmd_rewind st rest =
+  let apply_id id =
+    match Rewind.restore_to st.rewind ~id with
+    | Ok (rewind', sess', paths) ->
+      st.rewind <- rewind';
+      st.session <- sess';
+      persist_session st;
+      let files_note =
+        match paths with
+        | [] -> "no files modified"
+        | ps -> Printf.sprintf "restored %d file(s): %s" (List.length ps) (String.concat ", " ps)
+      in
+      confirm "Rewound to before checkpoint #%d (%s)" id files_note
+    | Error e -> println_ansi (red (Printf.sprintf "  ✗ %s" e))
+  in
+  let cps = Rewind.list st.rewind in
+  if cps = [] then
+    println_ansi (dim "  Nothing to rewind yet in this session.")
+  else
+    match rest with
+    | [id_str] ->
+      (match int_of_string_opt id_str with
+       | Some id -> apply_id id
+       | None -> usage "/rewind" "[checkpoint-id]")
+    | [] when Tty.is_tty () ->
+      let items =
+        List.map (fun (cp : Rewind.checkpoint) ->
+          let fcount = List.length cp.files in
+          let hint =
+            if fcount = 0 then "chat only"
+            else Printf.sprintf "%d file%s" fcount (if fcount = 1 then "" else "s")
+          in
+          let detail =
+            if fcount = 0 then Printf.sprintf "checkpoint #%d" cp.id
+            else Printf.sprintf "#%d · files: %s" cp.id
+                   (String.concat ", " (List.map fst cp.files))
+          in
+          Picker.item (Printf.sprintf "#%d  %s" cp.id cp.label) cp.id ~hint ~detail) cps
+      in
+      (match Picker.select ~title:"Rewind to before turn" ~filter:false items with
+       | None -> ()
+       | Some id -> apply_id id)
+    | [] ->
+      apply_id (List.hd cps).Rewind.id
+    | _ -> usage "/rewind" "[checkpoint-id]"
 
 let cmd_models net st =
     (try
@@ -610,6 +846,30 @@ let cmd_subagents st =
         println_ansi (yellow "  Configured but not loaded in this session — check warnings above/at startup.")
     end;
     println_ansi (dim "  /subagents add  ·  /subagents remove [name]")
+
+let cmd_skills rest =
+  let skills = Skills.discover () in
+  match rest with
+  | [name] ->
+    (match Skills.find name with
+     | None -> println_ansi (red (Printf.sprintf "  ✗ Skill '%s' not found." name))
+     | Some s ->
+       println_ansi (rule ~title:("Skill: " ^ s.name) ());
+       println_ansi (dim (Printf.sprintf "  %s · %s" (Skills.scope_to_string s.scope) s.path));
+       print_newline ();
+       println_ansi (render_markdown s.body))
+  | [] ->
+    if skills = [] then
+      println_ansi (dim "  No skills installed yet. Add SKILL.md files to .caravan/skills/ or ~/.caravan/skills/.")
+    else begin
+      println_ansi (rule ~title:"Skills" ());
+      List.iter (fun (s : Skills.skill) ->
+        println_ansi (Printf.sprintf "  %s %s  %s"
+          (cyan (pad_visible 22 s.name))
+          (dim (Printf.sprintf "[%-7s]" (Skills.scope_to_string s.scope)))
+          (dim s.description))) skills
+    end
+  | _ -> usage "/skills" "[name]"
 
 let cmd_tools st =
     let tools = Session.tools st.session in
@@ -1236,6 +1496,8 @@ let handle_slash_command net clock st line =
 
   | "/permissions" :: rest -> cmd_permissions rest
 
+  | ["/plan"] -> cmd_plan ()
+
   | "/system" :: rest -> cmd_system st rest
 
   | "/memory" :: rest -> cmd_memory st rest
@@ -1247,6 +1509,10 @@ let handle_slash_command net clock st line =
   | ["/history"] -> cmd_history st
 
   | "/export" :: rest -> cmd_export st rest
+
+  | "/sessions" :: rest -> cmd_sessions st rest
+
+  | "/rewind" :: rest -> cmd_rewind st rest
 
   | "/resume" :: rest -> cmd_resume st rest
 
@@ -1262,6 +1528,8 @@ let handle_slash_command net clock st line =
   | ["/subagents"] -> cmd_subagents st
 
   | ["/tools"] -> cmd_tools st
+
+  | "/skills" :: rest -> cmd_skills rest
 
   | "/plugins" :: rest -> cmd_plugins net clock st rest
 
@@ -1336,7 +1604,36 @@ let repl net clock st =
         ~tokens_in:st.total_tokens_in
         ~tokens_out:st.total_tokens_out
       in
-      println_ansi (Printf.sprintf "\n%s" status)
+      let (_, _, ctx_pct) =
+        Capability.context_fill ~model:st.model (Session.history_for_llm st.session)
+      in
+      let ctx_seg =
+        let s = Printf.sprintf "ctx %.0f%%" ctx_pct in
+        if ctx_pct >= 80.0 then " " ^ red s
+        else if ctx_pct >= 55.0 then " " ^ yellow s
+        else " " ^ dim s
+      in
+      let cache_seg =
+        if st.total_cached_in > 0 && st.total_tokens_in > 0 then
+          let pct = (100 * st.total_cached_in) / st.total_tokens_in in
+          " " ^ dim (Printf.sprintf "· cache %d%%" pct)
+        else ""
+      in
+      let cost_seg =
+        if st.total_cost_usd >= 0.001 then
+          " " ^ dim (Printf.sprintf "· ~$%.3f" st.total_cost_usd)
+        else ""
+      in
+      let mode_badge =
+        match !permission_mode with
+        | "auto"         -> ""
+        | "plan"         -> " " ^ bold (yellow "[PLAN]")
+        | "accept-edits" -> " " ^ cyan "[accept-edits]"
+        | "ask"          -> " " ^ yellow "[ask]"
+        | "readonly"     -> " " ^ red "[readonly]"
+        | other          -> " " ^ dim ("[" ^ other ^ "]")
+      in
+      println_ansi (Printf.sprintf "\n%s ·%s%s%s%s" status ctx_seg cache_seg cost_seg mode_badge)
     end;
     flush stdout
   in
@@ -1360,28 +1657,48 @@ let repl net clock st =
            [system_msg ("[User steering note]: " ^ n)];
          st.pending_nudge <- None
        | None -> ());
+      let before_sess = st.session in
+      let turn_files = Hashtbl.create 4 in
+      let record_turn () =
+        let files = Hashtbl.fold (fun k v acc -> (k, v) :: acc) turn_files [] in
+        let label = truncate_visible line 56 in
+        st.rewind <- Rewind.push st.rewind ~label ~session:before_sess ~files;
+        persist_session st
+      in
       (try
+        let (_, img_blocks, attached) = Types.extract_at_images line in
+        List.iter (fun (p, sz) ->
+          println_ansi (dim (Printf.sprintf "  📎 attached %s (%.1f KiB)" p (float_of_int sz /. 1024.0)))
+        ) attached;
+        let user_message =
+          if img_blocks <> [] then Types.user_multimodal_msg ~blocks:img_blocks line
+          else Types.user_msg line
+        in
         let stream_enabled = Config.get_stream () in
         let outcome =
           with_cancellable_turn (fun () ->
-            with_permissions (fun () ->
+            with_permissions ~tools:(Session.tools st.session) ~file_snapshots:turn_files (fun () ->
               if stream_enabled then
-                Session.turn_stream net clock st.session line ~on_token
+                Session.turn_msg_stream net clock st.session user_message ~on_token
               else
-                Session.turn net clock st.session line))
+                Session.turn_msg net clock st.session user_message))
         in
         match outcome with
         | Error `Interrupted ->
-          ignore (Session.save_checkpoint st.session);
+          record_turn ();
           if is_tty then print_newline ();
-          println_ansi (yellow "  ⊘ interrupted — back at prompt")
+          println_ansi (yellow "  ⊘ interrupted — back at prompt (use /rewind to undo edits)")
         | Ok (new_sess, result) ->
           st.session <- new_sess;
-          ignore (Session.save_checkpoint new_sess);
+          record_turn ();
           (match result.usage with
            | Some u ->
              st.total_tokens_in  <- st.total_tokens_in + u.prompt_tokens;
-             st.total_tokens_out <- st.total_tokens_out + u.completion_tokens
+             st.total_tokens_out <- st.total_tokens_out + u.completion_tokens;
+             st.total_cached_in  <- st.total_cached_in + Option.value ~default:0 u.cached_tokens;
+             (match Capability.estimate_cost_usd ~model:result.model u with
+              | Some usd -> st.total_cost_usd <- st.total_cost_usd +. usd
+              | None -> ())
            | None -> ());
           if not stream_enabled then begin
             if is_tty then
@@ -1394,7 +1711,7 @@ let repl net clock st =
           end;
           if not is_tty && stream_enabled then print_newline ()
       with exn ->
-        ignore (Session.save_checkpoint st.session);
+        record_turn ();
         if is_tty then print_newline ();
         Trace.error "repl" "%s" (Caravan_error.humanize exn);
         println_ansi (red (Printf.sprintf "\n  ✗ %s" (Caravan_error.humanize exn))));
@@ -1426,11 +1743,20 @@ let verbose_arg =
   let doc = "Show verbose tool call details and trace output." in
   Arg.(value & flag & info ["v"; "verbose"] ~doc)
 
+let resume_arg =
+  let doc = "Resume a saved session by ID (see /sessions)." in
+  Arg.(value & opt (some string) None & info ["resume"] ~docv:"SESSION_ID" ~doc)
+
+let plan_arg =
+  let doc = "Start in read-only Plan Mode (explore and plan before editing)." in
+  Arg.(value & flag & info ["plan"] ~doc)
+
 (* ── repl command ─────────────────────────────────────────────────────── *)
 
-let run_repl model_cli provider_cli base_url_cli system verbose =
+let run_repl model_cli provider_cli base_url_cli system verbose resume_id plan_flag =
   init_plugins ();
   let transcript = setup_frontend ~verbose () in
+  if plan_flag then permission_mode := "plan";
   let (provider_name, model, base_url) =
     resolve_cli_spec ~provider_cli ~model_cli ~base_url_cli
   in
@@ -1439,16 +1765,30 @@ let run_repl model_cli provider_cli base_url_cli system verbose =
   Eio_main.run (fun env ->
     Effects.with_env env @@ fun () ->
     let provider = resolve_provider_or_exit ~provider_name ~model ~base_url in
-    let sess = make_session ~net:env#net ~clock:env#clock
+    let base_sess = make_session ~net:env#net ~clock:env#clock
         ~provider_name ~model ~base_url ~system in
+    let (session_id, sess) =
+      match resume_id with
+      | None -> (Session_store.generate_id (), base_sess)
+      | Some id ->
+        (match Session_store.load ~provider ~tools:(Session.tools base_sess) id with
+         | Ok (meta, loaded) -> (meta.id, loaded)
+         | Error e ->
+           Printf.eprintf "Error: %s\n%!" e;
+           exit 1)
+    in
     let st = {
       session          = sess;
+      session_id;
+      rewind           = Rewind.empty;
       provider_name;
       model;
       provider;
       base_url;
       total_tokens_in  = 0;
       total_tokens_out = 0;
+      total_cached_in  = 0;
+      total_cost_usd   = 0.0;
       pending_nudge    = None;
     } in
     print_banner ();
@@ -1456,10 +1796,14 @@ let run_repl model_cli provider_cli base_url_cli system verbose =
       println_ansi (dim "  Type a message to chat, " ^ cyan "/help" ^
                     dim " for commands, " ^ cyan "/agent <task>" ^
                     dim " for autonomy.");
-      println_ansi (dim "  " ^ cyan "alt+enter" ^ dim " for a new line · " ^
-                    cyan "ctrl+r" ^ dim " to search history · paste is one message.");
+      println_ansi (dim "  " ^ cyan "/plan" ^ dim " read-only planning · " ^
+                    cyan "/sessions" ^ dim " search/resume · " ^
+                    cyan "/rewind" ^ dim " undo edits.");
       println_ansi (Printf.sprintf "  %s %s %s %s"
         (dim "Model") (bold (white model)) (dim "on") (bold (white provider_name)));
+      (match resume_id with
+       | Some id -> println_ansi (yellow (Printf.sprintf "  Resumed session: %s" id))
+       | None -> ());
       (match transcript with
        | Some path -> println_ansi (dim (Printf.sprintf "  Transcript: %s" path))
        | None -> ());
@@ -1471,14 +1815,16 @@ let run_repl model_cli provider_cli base_url_cli system verbose =
 let repl_cmd =
   let doc = "Start an interactive chat session (default command)." in
   let info = Cmd.info "repl" ~doc in
-  Cmd.v info Term.(const run_repl $ model_arg $ provider_arg $ base_url_arg $ system_arg $ verbose_arg)
+  Cmd.v info Term.(const run_repl $ model_arg $ provider_arg $ base_url_arg $ system_arg
+                   $ verbose_arg $ resume_arg $ plan_arg)
 
 (* ── agent command (one-shot autonomy) ────────────────────────────────── *)
 
-let run_agent model_cli provider_cli base_url_cli system max_turns quiet json_out verbose task =
+let run_agent model_cli provider_cli base_url_cli system max_turns quiet json_out verbose resume_id plan_flag task =
   init_plugins ();
   let quiet = quiet || json_out in
   let transcript = setup_frontend ~quiet ~verbose () in
+  if plan_flag then permission_mode := "plan";
   let (provider_name, model, base_url) =
     resolve_cli_spec ~provider_cli ~model_cli ~base_url_cli
   in
@@ -1486,8 +1832,19 @@ let run_agent model_cli provider_cli base_url_cli system max_turns quiet json_ou
   let exit_code = ref 0 in
   Eio_main.run (fun env ->
     Effects.with_env env @@ fun () ->
-    let sess = make_session ~net:env#net ~clock:env#clock
+    let base_sess = make_session ~net:env#net ~clock:env#clock
         ~provider_name ~model ~base_url ~system in
+    let (session_id, sess) =
+      match resume_id with
+      | None -> (Session_store.generate_id (), base_sess)
+      | Some id ->
+        (match Session_store.load ~provider:(Session.provider base_sess)
+                 ~tools:(Session.tools base_sess) id with
+         | Ok (meta, loaded) -> (meta.id, loaded)
+         | Error e ->
+           Printf.eprintf "Error: %s\n%!" e;
+           exit 1)
+    in
     let config =
       let base = Agent.default_config () in
       { base with Agent.max_turns = Option.value ~default:base.Agent.max_turns max_turns }
@@ -1499,7 +1856,7 @@ let run_agent model_cli provider_cli base_url_cli system max_turns quiet json_ou
     in
     let stream_enabled = Config.get_stream () && not quiet && not json_out in
     let result =
-      with_permissions (fun () ->
+      with_permissions ~tools:(Session.tools sess) (fun () ->
         if stream_enabled then
           Agent.run_stream ~config ~on_turn env#net env#clock sess task ~on_token
         else
@@ -1507,7 +1864,8 @@ let run_agent model_cli provider_cli base_url_cli system max_turns quiet json_ou
     in
     let mode = if json_out then Agent_output.Json else Agent_output.Plain in
     match result with
-    | Ok (_sess, res) ->
+    | Ok (final_sess, res) ->
+      ignore (Session_store.save ~id:session_id ~provider_name final_sess);
       if json_out then
         print_endline (Agent_output.format_success ~mode ~result:res ~transcript)
       else begin
@@ -1557,7 +1915,8 @@ let agent_cmd =
   ] in
   let info = Cmd.info "agent" ~doc ~man in
   Cmd.v info Term.(const run_agent $ model_arg $ provider_arg $ base_url_arg
-                   $ system_arg $ max_turns_arg $ quiet_arg $ json_arg $ verbose_arg $ task_arg)
+                   $ system_arg $ max_turns_arg $ quiet_arg $ json_arg $ verbose_arg
+                   $ resume_arg $ plan_arg $ task_arg)
 
 (* Alias: caravan run "<task>" *)
 let run_cmd =
@@ -1573,7 +1932,8 @@ let run_cmd =
   let json_arg = Arg.(value & flag & info ["json"] ~doc:"Emit JSON outcome.") in
   let info = Cmd.info "run" ~doc:"Alias of $(b,caravan agent)." in
   Cmd.v info Term.(const run_agent $ model_arg $ provider_arg $ base_url_arg
-                   $ system_arg $ max_turns_arg $ quiet_arg $ json_arg $ verbose_arg $ task_arg)
+                   $ system_arg $ max_turns_arg $ quiet_arg $ json_arg $ verbose_arg
+                   $ resume_arg $ plan_arg $ task_arg)
 
 (* ── complete command ─────────────────────────────────────────────────── *)
 
@@ -1591,7 +1951,7 @@ let run_complete model_cli provider_cli base_url_cli system verbose prompt_text 
     (try
       let stream_enabled = Config.get_stream () in
       let (_sess, result) =
-        with_permissions (fun () ->
+        with_permissions ~tools:(Session.tools sess) (fun () ->
           if stream_enabled then
             Session.turn_stream env#net env#clock sess prompt_text ~on_token
           else
@@ -2073,7 +2433,8 @@ let main () =
     `P "caravan providers --ladder            # model suggestions by size";
   ] in
   let info = Cmd.info "caravan" ~doc ~man ~version:Version.v in
-  let default_cmd = Term.(const run_repl $ model_arg $ provider_arg $ base_url_arg $ system_arg $ verbose_arg) in
+  let default_cmd = Term.(const run_repl $ model_arg $ provider_arg $ base_url_arg
+                          $ system_arg $ verbose_arg $ resume_arg $ plan_arg) in
   let cmd = Cmd.group ~default:default_cmd info
     [ repl_cmd; agent_cmd; run_cmd; complete_cmd; models_cmd; providers_cmd;
       init_cmd; doctor_cmd; config_cmd; web_cmd; mcp_cmd ]

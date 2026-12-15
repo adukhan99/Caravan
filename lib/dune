@@ -20,14 +20,18 @@
   (pps ppx_let ppx_yojson_conv))
  (modules
   Version
+  Path_filter
   Caravan_error
   Permission
   Effects
   Config
   Diff
-  Path_filter
   Types
   Capability
+  Project_context
+  Worktree
+  Skills
+  Persistent_memory
   System_prompt
   Document
   Formatter
@@ -37,6 +41,7 @@
   Trace
   Tls
   Plugin
+  Hooks
   Plugin_host
   Ui
   Monitor
@@ -44,6 +49,8 @@
   Tool
   Tool_call_fallback
   Session
+  Session_store
+  Rewind
   Prompt
   Template
   Subagent

@@ -23,6 +23,15 @@ type subagent_spec = {
     Returns [Error msg] if any tool name is not found in [registered]. *)
 val resolve_tools : Tool.packed_tool list -> string list -> (Tool.packed_tool list, string) result
 
+(** Built-in out-of-the-box subagent presets ([explore] — read-only codebase
+    researcher; [worker] — isolated implementation worker) inheriting
+    [provider] and [model]. *)
+val builtin_presets :
+  provider:Provider.packed_provider ->
+  model:string ->
+  registered_tools:Tool.packed_tool list ->
+  subagent_spec list
+
 val make_child_session : Session.t -> subagent_spec -> Session.t
 
 val delegate :

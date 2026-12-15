@@ -103,9 +103,13 @@ let all : t list = [
     ~complete:(fun a -> if last_is_first a then key_provider_names () else []);
 
   (* Safety and Tuning *)
-  cmd "/permissions" "Tool policy: auto | ask | readonly" ~group:"Safety and Tuning"
+  cmd "/permissions" "Tool policy: auto | accept-edits | ask | plan | readonly"
+    ~group:"Safety and Tuning"
     ~args:"[mode]"
-    ~complete:(fun a -> if last_is_first a then ["auto"; "ask"; "readonly"] else []);
+    ~complete:(fun a ->
+      if last_is_first a then ["auto"; "accept-edits"; "ask"; "plan"; "readonly"] else []);
+  cmd "/plan" "Toggle read-only Plan Mode (explore & plan before editing)"
+    ~group:"Safety and Tuning";
   cmd "/temp" "Creativity level (higher = more creative)" ~group:"Safety and Tuning"
     ~args:"<0.0-2.0>";
   cmd "/top_p" "Nucleus sampling" ~group:"Safety and Tuning" ~args:"<0.0-1.0>";
@@ -122,9 +126,25 @@ let all : t list = [
     ~aliases:["/summarize"];
   cmd "/history" "Show the conversation so far" ~group:"Session";
   cmd "/export" "Save the conversation to a file" ~group:"Session" ~args:"[file]";
-  cmd "/resume" "Restore the conversation from a checkpoint" ~group:"Session"
-    ~args:"[file]";
+  cmd "/sessions" "Browse, search, resume, or fork saved sessions" ~group:"Session"
+    ~args:"[search <q>|fork [id]|delete <id>]"
+    ~complete:(fun a ->
+      match a with
+      | [_] -> ["search"; "fork"; "delete"]
+      | [("fork" | "delete" | "rm"); _] ->
+        List.map (fun (m : Session_store.meta) -> m.id) (Session_store.list ())
+      | _ -> []);
+  cmd "/rewind" "Undo a recent turn and restore any files it modified" ~group:"Session"
+    ~args:"[checkpoint-id]";
+  cmd "/resume" "Restore a session by ID or checkpoint file" ~group:"Session"
+    ~args:"[id|file]";
   cmd "/tools" "List available tools for the agent (✎ = mutating)" ~group:"Session";
+  cmd "/skills" "List or inspect installed SKILL.md workflows" ~group:"Session"
+    ~args:"[name]"
+    ~complete:(fun a ->
+      if last_is_first a then
+        List.map (fun (s : Skills.skill) -> s.name) (Skills.discover ())
+      else []);
   cmd "/mcp" "Manage MCP server connections and tools" ~group:"Session"
     ~args:"[list|add|get|remove]" ~complete:complete_mcp
     ~example:"/mcp add github -- npx -y @modelcontextprotocol/server-github";

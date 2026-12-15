@@ -3191,3 +3191,550 @@ let%test_unit "bash_eio_timeout_cwd_and_cap" =
         assert (contains "bytes omitted" big_res);
         assert (String.length big_res < 20_000)
       )))
+
+(* ── Sprint 2: Project_context, Session_store+BM25, Permission, Hooks, Rewind ─ *)
+
+let%test_unit "project_context_discovery_and_budget" =
+  with_temp_dir "caravan_projctx" (fun dir ->
+    let repo = Filename.concat dir "repo" in
+    let sub  = Filename.concat repo "packages/core" in
+    let global_md = Filename.concat dir "global_caravan.md" in
+    Config.mkdir_p (Filename.concat repo ".git");
+    Config.mkdir_p sub;
+    write_txt global_md "Global rule: prefer pure OCaml.";
+    write_txt (Filename.concat repo "AGENTS.md") "Root guideline: use Yojson.Safe.";
+    write_txt (Filename.concat sub "CARAVAN.md") "Subdir rule: zero mutable state.";
+    (* Duplicate content in CLAUDE.md should be deduplicated *)
+    write_txt (Filename.concat sub "CLAUDE.md") "Subdir rule: zero mutable state.";
+
+    let sources =
+      Project_context.discover ~include_global:true ~global_path:global_md ~max_chars:10_000 sub
+    in
+    assert (List.length sources = 3);
+    (* Order: global -> repo root -> subdir *)
+    assert ((List.nth sources 0).label = "~/.caravan/CARAVAN.md");
+    assert ((List.nth sources 1).label = "AGENTS.md");
+    assert ((List.nth sources 2).label = "packages/core/CARAVAN.md");
+
+    (* Tight budget truncates cleanly *)
+    let big = String.make 1500 'x' in
+    write_txt (Filename.concat repo "AGENTS.md") big;
+    let tight =
+      Project_context.discover ~include_global:false ~max_chars:400 repo
+    in
+    assert (List.length tight = 1);
+    assert ((List.hd tight).truncated);
+    assert (Re.execp (Re.compile (Re.str "truncated at 400 chars")) (List.hd tight).content)
+  )
+
+let%test_unit "session_store_crud_fork_and_bm25" =
+  with_temp_dir "caravan_sessions" (fun dir ->
+    (* ID validation rejects traversal *)
+    assert (Result.is_error (Session_store.validate_id "../escape"));
+    assert (Result.is_error (Session_store.validate_id "a/b"));
+    assert (Result.is_error (Session_store.validate_id ""));
+    assert (Result.is_ok (Session_store.validate_id "20261214-120000-abcd"));
+
+    let prov = make_mock_provider "ok" in
+    let s1 =
+      make_session "claude-sonnet-5" prov
+      |> (fun s -> Session.add_messages s [
+           Types.user_msg "Fix edit_file atomic rename on Linux";
+           Types.assistant_msg "Implemented atomic write using Unix.rename in edit_file.";
+         ])
+    in
+    let s2 =
+      make_session "gpt-4o" prov
+      |> (fun s -> Session.add_messages s [
+           Types.user_msg "Configure Anthropic prompt cache_control breakpoints";
+           Types.assistant_msg "Added ephemeral cache_control headers for Anthropic messages.";
+         ])
+    in
+    let m1 = Result.get_ok (Session_store.save ~dir ~id:"sess-1" ~cwd:"/proj/a" ~provider_name:"anthropic" s1) in
+    let m2 = Result.get_ok (Session_store.save ~dir ~id:"sess-2" ~cwd:"/proj/b" ~provider_name:"openai" s2) in
+    assert (m1.title = "Fix edit_file atomic rename on Linux");
+    assert (List.length (Session_store.list ~dir ()) = 2);
+
+    (* Load round-trips history *)
+    let (loaded_meta, loaded_sess) =
+      Result.get_ok (Session_store.load ~dir ~provider:prov "sess-1")
+    in
+    assert (loaded_meta.id = "sess-1");
+    assert (List.length (Session.history loaded_sess) = 2);
+
+    (* Fork creates an independent copy *)
+    let (fork_meta, fork_sess) =
+      Result.get_ok (Session_store.fork ~dir ~provider:prov ~source_id:"sess-1" ~new_id:"sess-1-fork" ())
+    in
+    assert (fork_meta.id = "sess-1-fork");
+    assert (List.length (Session.history fork_sess) = 2);
+    assert (List.length (Session_store.list ~dir ()) = 3);
+
+    (* Pure BM25 ranking & snake_case tokenization *)
+    let toks = Session_store.Index.tokenize "edit_file atomic" in
+    assert (List.mem "edit_file" toks);
+    assert (List.mem "edit" toks);
+    assert (List.mem "file" toks);
+
+    let hits = Session_store.Index.search_store ~dir "anthropic cache_control" in
+    assert (hits <> []);
+    assert ((List.hd hits).meta.id = m2.id);
+
+    (* End-to-end Session_search tool via CARAVAN_SESSIONS_DIR *)
+    Unix.putenv "CARAVAN_SESSIONS_DIR" dir;
+    Fun.protect
+      ~finally:(fun () -> Unix.putenv "CARAVAN_SESSIONS_DIR" "")
+      (fun () ->
+         let tool = Tool.Tool (module CaravanTools.Session_search.Session_search) in
+         let out = Tool.dispatch tool {|{"query": "atomic rename", "limit": 2}|} in
+         assert (Re.execp (Re.compile (Re.str "sess-1")) out));
+
+    (* Delete removes session cleanly *)
+    assert (Result.is_ok (Session_store.delete ~dir "sess-1-fork"));
+    assert (List.length (Session_store.list ~dir ()) = 2)
+  )
+
+let%test_unit "permission_rule_engine_table" =
+  let open Permission in
+  let rules = [
+    { effect_ = Deny;  pattern = "bash:rm -rf *"; note = Some "never delete trees" };
+    { effect_ = Deny;  pattern = "read:.env*";    note = Some "secrets" };
+    { effect_ = Allow; pattern = "bash:dune *";   note = None };
+    { effect_ = Ask;   pattern = "bash:git push *"; note = None };
+  ] in
+  let is_allowed = function Allowed -> true | _ -> false in
+  let is_denied  = function Denied _ -> true | _ -> false in
+  let is_ask     = function Needs_approval _ -> true | _ -> false in
+
+  (* Deny beats Auto and Allow unconditionally *)
+  assert (is_denied (evaluate ~rules ~mode:Auto (Shell "rm -rf /tmp/foo")));
+  assert (is_denied (evaluate ~rules ~mode:Auto (Read_file ".env.local")));
+  (* Explicit Ask overrides Auto *)
+  assert (is_ask (evaluate ~rules ~mode:Auto (Shell "git push origin main")));
+  (* Allow rule overrides Ask mode *)
+  assert (is_allowed (evaluate ~rules ~mode:Ask (Shell "dune runtest")));
+  (* Unmatched shell in Ask mode prompts *)
+  assert (is_ask (evaluate ~rules ~mode:Ask (Shell "curl https://example.com")));
+  (* Accept_edits auto-allows writes, prompts on shell *)
+  assert (is_allowed (evaluate ~rules ~mode:Accept_edits (Write_file "lib/foo.ml")));
+  assert (is_ask (evaluate ~rules ~mode:Accept_edits (Shell "python3 script.py")));
+  (* Plan mode blocks writes & shell with guidance, allows reads *)
+  assert (is_allowed (evaluate ~rules ~mode:Plan (Read_file "lib/foo.ml")));
+  (match evaluate ~rules ~mode:Plan (Write_file "lib/foo.ml") with
+   | Denied msg -> assert (Re.execp (Re.compile (Re.str "Plan mode")) msg)
+   | _ -> failwith "Plan mode must deny Write_file");
+  assert (is_denied (evaluate ~rules ~mode:Plan (Shell "dune build")));
+
+  (* Dynamic session rule via policy_of_engine *)
+  Permission.reset_session_override ();
+  let session_rules = ref [] in
+  let prompts = ref 0 in
+  let pol =
+    Permission.policy_of_engine
+      ~rules
+      ~session_rules
+      ~on_prompt:(fun ~desc:_ ~suggested_pattern ->
+        incr prompts;
+        Allow_session_pattern suggested_pattern)
+      ~is_mutating:(fun n -> n = "bash")
+      Ask
+  in
+  (* First cargo call prompts and installs "bash:cargo *" for session *)
+  assert (pol "bash" {|{"command": "cargo test"}|});
+  assert (!prompts = 1);
+  (* Second cargo call auto-allowed via session rule without re-prompting *)
+  assert (pol "bash" {|{"command": "cargo build"}|});
+  assert (!prompts = 1);
+  (* Different binary still prompts *)
+  assert (pol "bash" {|{"command": "make all"}|});
+  assert (!prompts = 2)
+
+let%test_unit "hooks_plugin_lifecycle_and_shell" =
+  let ctx = Plugin.make () in
+  let blocker =
+    Hooks.on_pre_tool ~name:"no-rm" ~tool_pattern:"bash" (fun ~tool_name:_ ~args ->
+      if Re.execp (Re.compile (Re.str "rm ")) args then
+        Hooks.Block "rm is forbidden"
+      else Hooks.Allow)
+  in
+  let fiber = Plugin.use ctx blocker in
+  assert (Hooks.run_pre_tool ctx ~tool_name:"bash" ~args:{|{"command":"rm foo"}|}
+          = Hooks.Block "rm is forbidden");
+  assert (Hooks.run_pre_tool ctx ~tool_name:"bash" ~args:{|{"command":"ls"}|}
+          = Hooks.Allow);
+  (* Disposing the fiber reverts the listener (temporal composability) *)
+  Plugin.dispose fiber;
+  assert (Hooks.run_pre_tool ctx ~tool_name:"bash" ~args:{|{"command":"rm foo"}|}
+          = Hooks.Allow);
+
+  (* Declarative shell hook via Plugin_host builder: exit 2 blocks with output *)
+  let host = Plugin_host.create () in
+  let shell_comp =
+    Hooks.shell_hook_builder
+      (`Assoc [
+        "event",   `String "pre_tool";
+        "match",   `String "edit_*";
+        "command", `String "echo 'secret detected'; exit 2";
+      ])
+  in
+  let sf = Plugin.use (Plugin_host.context host) shell_comp in
+  assert (Hooks.run_pre_tool (Plugin_host.context host) ~tool_name:"edit_file" ~args:"{}"
+          = Hooks.Block "secret detected");
+  assert (Hooks.run_pre_tool (Plugin_host.context host) ~tool_name:"read_file" ~args:"{}"
+          = Hooks.Allow);
+  Plugin.dispose sf;
+  assert (Hooks.run_pre_tool (Plugin_host.context host) ~tool_name:"edit_file" ~args:"{}"
+          = Hooks.Allow)
+
+let%test_unit "rewind_file_and_session_rollback" =
+  with_temp_dir "caravan_rewind" (fun dir ->
+    let prov = make_mock_provider "ok" in
+    let s0 = make_session "mock" prov in
+    let s1 = Session.add_messages s0 [Types.user_msg "turn 1"] in
+    let a = Filename.concat dir "a.ml" in
+    let b = Filename.concat dir "b.ml" in
+    write_txt a "v1";
+
+    (* Capture pre-turn-1 states: a=v1, b=Absent *)
+    let snap1 = [
+      (a, Option.get (Rewind.snapshot_file a));
+      (b, Option.get (Rewind.snapshot_file b));
+    ] in
+    write_txt a "v2";
+    write_txt b "created_in_turn_1";
+    let stack = Rewind.push Rewind.empty ~label:"turn 1" ~session:s0 ~files:snap1 in
+
+    (* Capture pre-turn-2 state: a=v2 *)
+    let snap2 = [(a, Option.get (Rewind.snapshot_file a))] in
+    write_txt a "v3";
+    let stack = Rewind.push stack ~label:"turn 2" ~session:s1 ~files:snap2 in
+    assert (Rewind.length stack = 2);
+
+    (* Rewind all the way back to before checkpoint #1 *)
+    let (stack', restored_sess, paths) =
+      Result.get_ok (Rewind.restore_to stack ~id:1)
+    in
+    assert (Rewind.length stack' = 0);
+    assert (Session.history restored_sess = []);
+    assert (read_file a = "v1");
+    assert (not (Sys.file_exists b));
+    assert (List.mem a paths);
+    assert (List.mem b paths)
+  )
+
+(* ── Sprint 3: Skills, Persistent_memory, Native Anthropic, Telemetry ─── *)
+
+let%test_unit "skills_discovery_override_and_crud" =
+  with_temp_dir "caravan_skills" (fun dir ->
+    let udir = Filename.concat dir "user_skills" in
+    let proj = Filename.concat dir "proj" in
+    Config.mkdir_p udir;
+    Config.mkdir_p proj;
+
+    (* Invalid names rejected *)
+    assert (Result.is_error (Skills.validate_name "../bad"));
+    assert (Result.is_error (Skills.validate_name "HasCaps"));
+    assert (Result.is_ok (Skills.validate_name "dune-release_1"));
+
+    (* Save user skill and project override *)
+    let _ = Result.get_ok (Skills.save ~user_dir:udir ~cwd:proj ~scope:Skills.User
+      ~name:"dune-check" ~description:"User dune check" ~triggers:["dune"; "build"]
+      ~body:"Run dune build && dune runtest." ()) in
+    let _ = Result.get_ok (Skills.save ~user_dir:udir ~cwd:proj ~scope:Skills.Project
+      ~name:"dune-check" ~description:"Project dune check"
+      ~body:"Run opam exec -- dune runtest." ()) in
+    let _ = Result.get_ok (Skills.save ~user_dir:udir ~cwd:proj ~scope:Skills.User
+      ~name:"git-audit" ~description:"Audit git history"
+      ~body:"Check git log -n 20." ()) in
+
+    let all = Skills.discover ~user_dir:udir ~cwd:proj () in
+    assert (List.length all = 2);
+    (* Project scope overrides user scope on name collision *)
+    let dc = Option.get (Skills.find ~user_dir:udir ~cwd:proj "dune-check") in
+    assert (dc.scope = Skills.Project);
+    assert (dc.description = "Project dune check");
+
+    (* Index only emits compact one-line summaries (progressive disclosure) *)
+    let idx = Option.get (Skills.render_index all) in
+    assert (Re.execp (Re.compile (Re.str "dune-check")) idx);
+    assert (not (Re.execp (Re.compile (Re.str "opam exec")) idx));
+
+    (* Delete removes project override, revealing user skill underneath *)
+    assert (Result.is_ok (Skills.delete ~user_dir:udir ~cwd:proj ~scope:Skills.Project "dune-check"));
+    let dc_user = Option.get (Skills.find ~user_dir:udir ~cwd:proj "dune-check") in
+    assert (dc_user.scope = Skills.User)
+  )
+
+let%test_unit "persistent_memory_crud_and_budget" =
+  with_temp_dir "caravan_mem" (fun dir ->
+    let udir = Filename.concat dir "user" in
+    let proj = Filename.concat dir "proj" in
+    Config.mkdir_p udir;
+    Config.mkdir_p proj;
+
+    assert (Result.is_ok (Persistent_memory.add_entry ~user_dir:udir ~cwd:proj Persistent_memory.User "Prefer pure OCaml over C bindings."));
+    (* Deduplicates identical entry *)
+    assert (Result.is_ok (Persistent_memory.add_entry ~user_dir:udir ~cwd:proj Persistent_memory.User "prefer pure ocaml over c bindings."));
+    assert (List.length (Persistent_memory.read_entries ~user_dir:udir ~cwd:proj Persistent_memory.User) = 1);
+
+    assert (Result.is_ok (Persistent_memory.add_entry ~user_dir:udir ~cwd:proj Persistent_memory.Project "Always run dune runtest before finishing."));
+    (* Replace unique match *)
+    assert (Result.is_ok (Persistent_memory.replace_entry ~user_dir:udir ~cwd:proj Persistent_memory.Project
+      ~match_substr:"dune runtest" ~replacement:"Always run dune build && dune runtest."));
+    assert (Persistent_memory.read_entries ~user_dir:udir ~cwd:proj Persistent_memory.Project
+            = ["Always run dune build && dune runtest."]);
+
+    (* Budget guard refuses oversized entry *)
+    assert (Result.is_error (Persistent_memory.add_entry ~user_dir:udir ~cwd:proj ~max_chars:80 Persistent_memory.User (String.make 100 'z')));
+
+    (* Layer renders both scopes *)
+    let layer = Option.get (Persistent_memory.load_layer ~user_dir:udir ~cwd:proj ()) in
+    assert (Re.execp (Re.compile (Re.str "Prefer pure OCaml")) layer);
+    assert (Re.execp (Re.compile (Re.str "dune build && dune runtest")) layer);
+
+    (* Remove entry *)
+    assert (Result.is_ok (Persistent_memory.remove_entry ~user_dir:udir ~cwd:proj Persistent_memory.Project ~match_substr:"dune build"));
+    assert (Persistent_memory.read_entries ~user_dir:udir ~cwd:proj Persistent_memory.Project = [])
+  )
+
+let%test_unit "anthropic_native_wire_caching_and_parsing" =
+  let cfg = CaravanProviders.Anthropic.make_config ~api_key:"sk-ant-test" ~model:"claude-sonnet-5" () in
+  let tc1 = Types.{ id = "toolu_1"; name = "read_file"; args = {|{"path":"a.ml"}|}; extra_content = None } in
+  let tc2 = Types.{ id = "toolu_2"; name = "glob"; args = {|{"pattern":"*.ml"}|}; extra_content = None } in
+  let msgs = [
+    Types.system_msg "You are Caravan.";
+    Types.user_msg "Inspect the repo.";
+    Types.assistant_tool_msg ~tool_calls:[tc1; tc2] "Checking files.";
+    Types.tool_msg "toolu_1" "  1 | let x = 1";
+    Types.tool_msg "toolu_2" "a.ml";
+  ] in
+  let tools = [
+    Tool.Tool (module CaravanTools.Read_file.Read_file);
+    Tool.Tool (module CaravanTools.Glob.Glob);
+  ] in
+  let body = CaravanProviders.Anthropic.build_request_body cfg ~tools msgs ~stream:false in
+  let open Yojson.Safe.Util in
+  (* 1. System prompt is top-level block with cache_control *)
+  let sys = body |> member "system" |> to_list in
+  assert (List.length sys = 1);
+  assert (List.hd sys |> member "cache_control" |> member "type" |> to_string = "ephemeral");
+  (* 2. Last tool has cache_control breakpoint, earlier tool does not *)
+  let wire_tools = body |> member "tools" |> to_list in
+  assert (List.length wire_tools = 2);
+  assert (List.nth wire_tools 0 |> member "cache_control" = `Null);
+  assert (List.nth wire_tools 1 |> member "cache_control" |> member "type" |> to_string = "ephemeral");
+  (* 3. Consecutive Tool results merged into one user message with cache_control on last block *)
+  let wire_msgs = body |> member "messages" |> to_list in
+  assert (List.length wire_msgs = 3);
+  let last_msg = List.nth wire_msgs 2 in
+  assert (last_msg |> member "role" |> to_string = "user");
+  let last_blocks = last_msg |> member "content" |> to_list in
+  assert (List.length last_blocks = 2);
+  assert (List.nth last_blocks 1 |> member "type" |> to_string = "tool_result");
+  assert (List.nth last_blocks 1 |> member "cache_control" |> member "type" |> to_string = "ephemeral");
+
+  (* 4. Native response & cache usage parsing *)
+  let resp_json = {|{
+    "id": "msg_1",
+    "type": "message",
+    "role": "assistant",
+    "stop_reason": "tool_use",
+    "content": [
+      {"type": "text", "text": "Let me edit that."},
+      {"type": "tool_use", "id": "toolu_9", "name": "edit_file", "input": {"path": "a.ml", "old_string": "1", "new_string": "2"}}
+    ],
+    "usage": {
+      "input_tokens": 200,
+      "cache_creation_input_tokens": 800,
+      "cache_read_input_tokens": 9000,
+      "output_tokens": 150
+    }
+  }|} in
+  let parsed = CaravanProviders.Anthropic.parse_complete_response resp_json "claude-sonnet-5" in
+  assert (parsed.value.content = "Let me edit that.");
+  assert (parsed.finish_reason = Some "tool_use");
+  (match parsed.value.tool_calls with
+   | Some [tc] -> assert (tc.id = "toolu_9" && tc.name = "edit_file")
+   | _ -> failwith "expected one parsed tool_use");
+  let u = Option.get parsed.usage in
+  assert (u.prompt_tokens = 10_000);
+  assert (u.cached_tokens = Some 9_000);
+  assert (u.completion_tokens = 150);
+  (* 5. Monitor formats cached % and indicative cost *)
+  let fmt = Monitor.format_usage parsed in
+  assert (Re.execp (Re.compile (Re.str "90% cached")) fmt);
+  assert (Re.execp (Re.compile (Re.str "~$")) fmt);
+  assert (Option.is_some (Capability.estimate_cost_usd ~model:"claude-sonnet-5" u));
+  assert (Capability.estimate_cost_usd ~model:"my-local-gguf" u = None)
+
+(* ── Phase 5: Multimodal, MCP HTTP/Hints, Worktree, Presets, Todo ─────── *)
+
+let%test_unit "multimodal_blocks_and_at_images" =
+  (* RFC 4648 Base64 test vectors *)
+  assert (Types.base64_encode "" = "");
+  assert (Types.base64_encode "f" = "Zg==");
+  assert (Types.base64_encode "fo" = "Zm8=");
+  assert (Types.base64_encode "foo" = "Zm9v");
+  assert (Types.base64_encode "foobar" = "Zm9vYmFy");
+
+  with_temp_dir "caravan_img" (fun dir ->
+    let png = Filename.concat dir "shot.png" in
+    (* Minimal PNG magic header *)
+    write_txt png "\x89PNG\r\n\x1a\nfakebytes";
+    let prompt = Printf.sprintf "Describe @%s please" png in
+    let (_, blocks, attached) = Types.extract_at_images prompt in
+    assert (List.length attached = 1);
+    assert (List.length blocks = 2);
+
+    (* OpenAI wire format emits multimodal array with data URI *)
+    let msg = Types.user_multimodal_msg ~blocks prompt in
+    let wire = Types.chat_message_to_wire_json msg in
+    let open Yojson.Safe.Util in
+    let parts = wire |> member "content" |> to_list in
+    assert (List.length parts = 2);
+    assert (List.nth parts 1 |> member "type" |> to_string = "image_url");
+    let url = List.nth parts 1 |> member "image_url" |> member "url" |> to_string in
+    assert (String.starts_with ~prefix:"data:image/png;base64," url);
+
+    (* Export/import JSON round-trips blocks *)
+    let exported = Types.chat_message_to_json msg in
+    let restored = Result.get_ok (Types.chat_message_of_json_result exported) in
+    assert (restored.blocks = msg.blocks);
+
+    (* Native Anthropic wire format emits base64 image block & signed thinking block *)
+    let cfg = CaravanProviders.Anthropic.make_config ~api_key:"k" ~model:"claude-sonnet-5" () in
+    let assistant_with_thinking =
+      Types.make_message
+        ~blocks:[Types.Thinking { text = "step 1"; signature = Some "sig_abc" }]
+        Types.Assistant "Here is what I see."
+    in
+    let body =
+      CaravanProviders.Anthropic.build_request_body cfg [msg; assistant_with_thinking] ~stream:false
+    in
+    let wire_msgs = body |> member "messages" |> to_list in
+    let u_blocks = List.nth wire_msgs 0 |> member "content" |> to_list in
+    assert (List.nth u_blocks 1 |> member "type" |> to_string = "image");
+    assert (List.nth u_blocks 1 |> member "source" |> member "media_type" |> to_string = "image/png");
+    let a_blocks = List.nth wire_msgs 1 |> member "content" |> to_list in
+    assert (List.nth a_blocks 0 |> member "type" |> to_string = "thinking");
+    assert (List.nth a_blocks 0 |> member "signature" |> to_string = "sig_abc")
+  )
+
+let%test_unit "mcp_annotations_and_http_sse_parsing" =
+  let dummy_client : Mcp.mcp_client = {
+    name = "docs";
+    write_line = (fun _ -> ());
+    read_line = (fun () -> None);
+    send_rpc = (fun _ _ -> Error "offline");
+    send_notif = (fun _ -> ());
+    close = (fun () -> ());
+    next_id = 1;
+    mutex = Mutex.create ();
+  } in
+  (* Tool with readOnlyHint=true becomes non-mutating *)
+  let ro_json = `Assoc [
+    ("name", `String "search_docs");
+    ("inputSchema", `Assoc [("type", `String "object")]);
+    ("annotations", `Assoc [("readOnlyHint", `Bool true)]);
+  ] in
+  let ro_def = Option.get (Mcp.parse_tool_def ro_json) in
+  assert ro_def.read_only;
+  let ro_tool = Mcp.make_packed_tool dummy_client ro_def in
+  assert (not (Tool.is_mutating_packed ro_tool));
+
+  (* Tool without readOnlyHint defaults to mutating *)
+  let rw_json = `Assoc [
+    ("name", `String "create_issue");
+    ("description", `String "Creates an issue");
+    ("inputSchema", `Assoc [("type", `String "object")]);
+  ] in
+  let rw_def = Option.get (Mcp.parse_tool_def rw_json) in
+  assert (not rw_def.read_only);
+  assert (Tool.is_mutating_packed (Mcp.make_packed_tool dummy_client rw_def));
+
+  (* Streamable HTTP SSE body parsing picks matching JSON-RPC id *)
+  let sse =
+    "event: message\n\
+     data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\n\
+     event: message\n\
+     data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"tools\":[]}}\n\n"
+  in
+  let parsed = Result.get_ok (Mcp.parse_http_rpc_body ~expected_id:7 sse) in
+  assert (Yojson.Safe.Util.(parsed |> member "id" |> to_int) = 7)
+
+let%test_unit "subagent_presets_effects_and_worktree" =
+  let prov = make_mock_provider "ok" in
+  let all = CaravanTools.All_tools.all_tools in
+  let presets = Subagent.builtin_presets ~provider:prov ~model:"mock" ~registered_tools:all in
+  let explore = List.find (fun (s : Subagent.subagent_spec) -> s.name = "explore") presets in
+  let worker  = List.find (fun (s : Subagent.subagent_spec) -> s.name = "worker") presets in
+  (* explore preset must be strictly read-only *)
+  let explore_names = List.map Tool.name_of_packed explore.tools in
+  assert (List.mem "read_file" explore_names);
+  assert (List.mem "glob" explore_names);
+  assert (not (List.mem "bash" explore_names));
+  assert (not (List.mem "edit_file" explore_names));
+  let worker_names = List.map Tool.name_of_packed worker.tools in
+  assert (List.mem "edit_file" worker_names);
+  assert (List.mem "bash" worker_names);
+
+  (* Delegate honors Effects.Spawn_subagent when handled *)
+  Eio_main.run (fun env ->
+    let del =
+      CaravanTools.Delegate.make ~net:env#net ~clock:env#clock
+        ~registered_tools:all ~subagent_specs:presets ()
+    in
+    let intercepted = ref None in
+    let out =
+      Effects.run_with_effects
+        ~on_spawn:(fun role task ->
+          intercepted := Some (role, task);
+          Ok "handled via effect")
+        (fun () ->
+           Tool.dispatch del {|{"subagent":"explore","task":"find diff"}|})
+    in
+    assert (!intercepted = Some ("explore", "find diff"));
+    assert (out = "handled via effect"));
+
+  (* Ephemeral git worktree isolation + automatic cleanup *)
+  with_temp_dir "caravan_wt_repo" (fun repo ->
+    let run_sh cmd =
+      let rc = Sys.command (Printf.sprintf "cd %s && %s >/dev/null 2>&1" (Filename.quote repo) cmd) in
+      if rc <> 0 then failwith ("git setup failed: " ^ cmd)
+    in
+    run_sh "git init -b main";
+    run_sh "git config user.email test@caravan.local";
+    run_sh "git config user.name Caravan";
+    write_txt (Filename.concat repo "hello.txt") "main_v1\n";
+    run_sh "git add hello.txt && git commit -m init";
+
+    let wt_path_ref = ref "" in
+    let res =
+      Worktree.with_worktree ~repo_root:repo ~label:"worker 1" (fun wt ->
+        wt_path_ref := wt.path;
+        write_txt (Filename.concat wt.path "hello.txt") "worktree_edit\n";
+        Worktree.summary wt)
+    in
+    let summary = Result.get_ok res in
+    assert (Re.execp (Re.compile (Re.str "hello.txt")) summary);
+    (* Main repo untouched and ephemeral worktree directory cleaned up *)
+    assert (read_file (Filename.concat repo "hello.txt") = "main_v1\n");
+    assert (not (Sys.file_exists !wt_path_ref))
+  )
+
+let%test_unit "todo_checklist_tool" =
+  CaravanTools.Todo.reset ();
+  let tool = Tool.Tool (module CaravanTools.Todo.Todo) in
+  assert (not (Tool.is_mutating_packed tool));
+  let s1 =
+    Tool.dispatch tool
+      {|{"action":"set","items":[{"id":"1","title":"Audit","status":"done"},{"id":"2","title":"Ship","status":"in_progress"}]}|}
+  in
+  assert (Re.execp (Re.compile (Re.str "1/2 done")) s1);
+  let s2 = Tool.dispatch tool {|{"action":"update","id":"2","status":"done"}|} in
+  assert (Re.execp (Re.compile (Re.str "2/2 done")) s2);
+  let err = Tool.dispatch tool {|{"action":"update","id":"99","status":"done"}|} in
+  assert (Re.execp (Re.compile (Re.str "not found")) err);
+  let cleared = Tool.dispatch tool {|{"action":"clear"}|} in
+  assert (Re.execp (Re.compile (Re.str "cleared")) cleared);
+  assert (CaravanTools.Todo.snapshot () = [])

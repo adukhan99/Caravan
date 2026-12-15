@@ -29,6 +29,43 @@ let resolve_tools registered names =
   else
     Ok (List.filter_map (function (_, Some t) -> Some t | _ -> None) resolved)
 
+let pick_available registered names =
+  List.filter_map (fun n -> Tool.find_tool registered n) names
+
+let builtin_presets ~provider ~model ~registered_tools =
+  let explore_tools =
+    pick_available registered_tools
+      ["read_file"; "glob"; "grep"; "ls"; "session_search"; "skill_load"; "finish"]
+  in
+  let worker_tools =
+    pick_available registered_tools
+      ["read_file"; "edit_file"; "write_file"; "glob"; "grep"; "ls"; "bash"; "finish"]
+  in
+  [
+    {
+      name = "explore";
+      role = "parallel";
+      system_prompt =
+        "You are a fast, read-only codebase explorer. Search files with glob/grep, \
+         read relevant slices with read_file, and report concrete file paths, line \
+         numbers, and verified findings. Never guess about code you did not read.";
+      tools = explore_tools;
+      provider = Some provider;
+      model = Some model;
+    };
+    {
+      name = "worker";
+      role = "atomic";
+      system_prompt =
+        "You are a focused implementation worker. Execute the assigned change cleanly \
+         using read_file, edit_file, write_file, and bash verification, then call \
+         finish with a concise summary of files changed and test results.";
+      tools = worker_tools;
+      provider = Some provider;
+      model = Some model;
+    };
+  ]
+
 (** Build a fresh, isolated child session.
     - Always starts COLD: no parent conversation history is propagated.
     - Injects [compaction_suffix] into the system prompt.

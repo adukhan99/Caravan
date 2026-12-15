@@ -72,6 +72,11 @@ val run_conversations_stream : ?max_turns:int -> ?on_turn:(int -> int -> unit) -
 val turn : _ Eio.Net.t -> _ Eio.Time.clock -> t -> string -> t * chat_message result_with_meta
 val turn_stream : _ Eio.Net.t -> _ Eio.Time.clock -> t -> string -> on_token:(string -> unit) -> t * chat_message result_with_meta
 
+(** Turn variants accepting a pre-constructed {!Types.chat_message}
+    (e.g. a multimodal message with image blocks). *)
+val turn_msg : _ Eio.Net.t -> _ Eio.Time.clock -> t -> chat_message -> t * chat_message result_with_meta
+val turn_msg_stream : _ Eio.Net.t -> _ Eio.Time.clock -> t -> chat_message -> on_token:(string -> unit) -> t * chat_message result_with_meta
+
 val summarise : ?prompt_fn:(chat_message list -> string) -> _ Eio.Net.t -> _ Eio.Time.clock -> t -> t * string
 
 val export_json : t -> Yojson.Safe.t

@@ -159,16 +159,28 @@ let environment_preamble () =
     then the environment preamble, then [user_system] appended as the
     final layer.  Returns [None] only under [replace] with no user
     text. *)
-let compose ?(capability = Capability.conservative) ?user_system
+let compose ?(capability = Capability.conservative) ?project_context ?user_system
     ?(replace = false) () =
   if replace then user_system
   else
+    let proj_layer =
+      match project_context with
+      | Some opt -> opt
+      | None -> Project_context.load_layer capability
+    in
+    let skills_layer = Skills.discover () |> Skills.render_index in
+    let memory_layer = Persistent_memory.load_layer () in
+    let opt_list = function
+      | Some s when String.trim s <> "" -> [s]
+      | _ -> []
+    in
     let layers =
       [base ()]
-      @ (match tool_format_layer capability with Some l -> [l] | None -> [])
+      @ opt_list (tool_format_layer capability)
       @ [environment_preamble ()]
-      @ (match user_system with
-         | Some s when String.trim s <> "" -> [s]
-         | _ -> [])
+      @ opt_list proj_layer
+      @ opt_list skills_layer
+      @ opt_list memory_layer
+      @ opt_list user_system
     in
     Some (String.concat "\n\n" layers)

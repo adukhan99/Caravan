@@ -22,13 +22,14 @@ val tool_format_layer : Capability.t -> string option
     never rebuild per turn. *)
 val environment_preamble : unit -> string
 
-(** [compose ?capability ?user_system ?replace ()] assembles the final
-    system prompt. With [replace = true] the result is exactly
-    [user_system] (possibly [None]); otherwise the shipped layers with
-    [user_system] appended last. Defaults: {!Capability.conservative},
-    no user text, [replace = false]. *)
+(** [compose ?capability ?project_context ?user_system ?replace ()] assembles
+    the final system prompt. With [replace = true] the result is exactly
+    [user_system] (possibly [None]); otherwise the shipped layers (base,
+    optional tool-format layer, environment preamble, optional discovered
+    project instructions, and [user_system]) are concatenated. *)
 val compose :
   ?capability:Capability.t ->
+  ?project_context:string option ->
   ?user_system:string ->
   ?replace:bool ->
   unit ->
